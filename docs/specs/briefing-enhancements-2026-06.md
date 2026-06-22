@@ -1,0 +1,122 @@
+# Spec — Briefing Layer Enhancements (2026-06)
+
+Turns the [`docs/research/`](../research/README.md) audit backlog into ordered, testable implementation tickets. Each ticket names the real code seam it touches, the source repo + license, an effort estimate, and a test plan. Sequenced into tranches; tranches ship independently.
+
+## Goals
+
+Advance the three confirmed near-term transfers, plus license-clean cross-cutting wins:
+1. **Mode-specific planning & ranking** — add preference learning and real per-mode structure (currently heuristic).
+2. **Calendar & task sources** — *use* the existing connectors in planning (we already fetch them).
+3. **Richer preprocessing** — OCR, translation, and smarter transcript acquisition.
+
+## Current-state anchors (verified)
+
+- Scoring: `ingest.score_items()` (ingest.py:203) — additive, transparent via `BriefingItem.score_reasons`; `_apply_diversity_penalty` (ingest.py:323); dedupe `dedupe_items()` + `_dedupe_key()` (ingest.py:298/1230).
+- Planning: `planner.build_episode_plan()` (planner.py:22); per-mode selection `_select_items_for_template` (planner.py:194); static `_template_blueprint` (planner.py:392); markdown in `render_episode_markdown` (planner.py:72).
+- State: `storage.BriefingStore` + `SCHEMA`/`MIGRATIONS` (storage.py:16/62) — tables `sources/items/episodes/notes`, scoped by `briefing_id`. **No ratings table.**
+- Models: `models.py` — `BriefingItem` has `score`/`score_reasons`/`category`; `BriefingConfig` has `interests`, `source_diversity_penalty`, `media_transcription_provider`. `BriefingTemplate` = digest/deep-dive/compare/study-notes/conversation.
+- Config: TOML via `config.load_config()` (config.py:184); starter in `STARTER_CONFIG`.
+- Tests: `tests/test_briefing.py` (49 tests), pytest + `typer.testing.CliRunner`, direct module imports.
+
+## Testing strategy (per CLAUDE.md hybrid policy)
+
+- **TDD for pure logic / filters / ranking math** — Tranche 1 utilities, the preference-scoring signals, time-decay, dedup, per-mode selection, sentence clipping. Test written first; the test is the spec.
+- **Integration tests with committed real fixtures** — external boundaries: a captured RSS `<podcast:transcript>` sample, a yt-dlp subtitle JSON, a Gmail metadata payload, a Reddit/HN JSON page. Test parsing/coercion against the fixture.
+- **Contract tests** — the script-gen→TTS schema (`{title, lines:[{speaker, paragraph}]}`) pinned on both producer and consumer; model-by-role config keys pinned against the renderer.
+- **CLI tests** — every new `nn brief` subcommand gets a `CliRunner` test.
+- Every change updates tests in the same commit. No deferred tests.
+
+---
+
+## Tranche 1 — Pure-logic preprocessing utilities  ·  [Task #2]
+
+New module `src/neuralnoise/briefing/preprocessing.py`. All pure functions, TDD-first. Low risk, immediately useful, license-clean (Apache/MIT).
+
+| Ticket | Source (license) | Seam | Effort |
+|---|---|---|---|
+| `strip_llm_artifacts(text)` — scrub "let me know"/"feel free to"/meta-closings (EN + CJK) | AI-Video-Transcriber (Apache) | new module; wire into `planner.render_episode_markdown` summary output + `query` answers | S |
+| `clip_at_sentence_boundary(text, max_chars)` — clip at last `./!/?/\n\n`, hard-cut only if last break <50% | summarize (MIT) | new module; use in `score_items`/ingest content truncation | S |
+| `caption_is_truncated(text, duration_s)` — `words < duration/3` for >3min | summarize (MIT) | new module; consumed in Tranche 4 subtitle path | S |
+| `split_into_sentences(text)` — robust sentence split (no naive `". "`) | news-summarizer lesson | new module | S |
+| `time_decay_weight(age_days, half_life_days)` — `exp(-ln2/half_life·days)` | condenseit (MIT) | new module; consumed by Tranche 2 | S |
+
+**Tests:** `tests/test_preprocessing.py` — table-driven cases incl. CJK tails, abbreviation edge cases ("Dr. Smith"), boundary < 50%, decay half-life math (`weight(half_life) == 0.5`).
+
+---
+
+## Tranche 2 — Preference-learning ranker (Priority 1)  ·  [Task #3]
+
+Port condenseit's transparent, additive learning ranker (MIT). The biggest single win.
+
+1. **Ratings store** — add `ratings` table to `storage.SCHEMA` (`item_key, briefing_id, rating REAL, signal TEXT ['explicit'|'read'|'skip'|'replay'|'save'|'dismiss'], created_at`); `BriefingStore.add_rating()` / `list_ratings()`. Idempotent `CREATE TABLE IF NOT EXISTS`. **[M]**
+2. **`nn brief rate <item> <1-5>` CLI** + implicit capture hooks (later: mine play/skip). We have no GUI, so explicit `rate` is the cold-start path. **[S]**
+3. **Preference signals in `score_items`** — new `preferences.py` building a profile from ratings: liked/disliked term overlap, title bigram overlap, source-mean−neutral, category-mean−neutral, implicit signals (read=3.8/save=4.5/dismiss=1.5 scaled 0.5), **time-decay** (Tranche 1) weighting each rating (30-day half-life default), auto-derived dislike keywords from 1–2★ vocab. **[M]**
+4. **`score_breakdown`** — extend `BriefingItem` with an optional `score_breakdown: dict[str, float]` (keep `score_reasons` for prose) so each signal's contribution is inspectable. **[S]**
+5. Config: `preference_learning_enabled` (default false), `preference_half_life_days` (30), `min_ratings` (5). **[S]**
+
+**Tests (TDD):** `tests/test_preferences.py` — decay direction, min_ratings gate, explicit>implicit dominance, dislike-keyword derivation, breakdown sums to score delta. CLI test for `rate`.
+
+**Caveat:** batch profile rebuild per run is fine at single-user scale (document it).
+
+---
+
+## Tranche 3 — Mode-specific planning + model-by-role (Priority 1)  ·  [Task #4]
+
+Give each mode real structure instead of only item selection + a static blueprint.
+
+1. **Per-mode section schema** — Pydantic models with `Literal` slot names per mode (e.g. digest = `[headlines, why_it_matters, watchlist]`; deep-dive = `[thesis, evidence, tensions, implications]`), in a new `blueprints.py`. Replaces the flat `_template_blueprint` string list with a typed, fillable structure carried on `EpisodePlan.blueprint`. **[M]**
+2. **Phase-split planning** — optional Phase-1 outline (assign selected items → sections) written as an inspectable artifact (`episode_outline.json`) before script-gen/TTS spend (deer-flow/open-notebook). **[M]**
+3. **Coverage checklist gate** — per-mode required-coverage (e.g. morning brief must include a calendar glance if calendar items exist); surfaced in `doctor`/audit, not a hard failure by default. **[S]**
+4. **Model-by-role registry** — `BriefingConfig.models: {outline, script, tts, embedding}` (open-notebook pattern) so a mode can use a cheap planner + premium script model. Thread into render backend. **[S]**
+
+**Tests (TDD):** per-mode schema population from a fixed item set; outline assigns every selected item to exactly one section; coverage gate flags a missing calendar glance; config round-trips model-by-role.
+
+---
+
+## Tranche 4 — Richer preprocessing in ingest (Priority 3)  ·  [Task #5]
+
+1. **Subtitle fast-path** — before media Whisper transcription, try platform captions (yt-dlp) + `caption_is_truncated` guard (Tranche 1); fall back to Whisper. Extends the resumable media job in `ingest.py`. **[M]**
+2. **Podcast `<podcast:transcript>` RSS chain** — in the RSS/podcast path, prefer a published transcript (Podcasting 2.0) → enclosure → og:audio before transcribing. **[M]**
+3. **Chunked LLM translation** — `should_translate()` gate (normalize `zh-cn`/`zh-hans`→`zh`, skip if source==target) + paragraph→sentence chunking + per-chunk position context, for foreign transcripts → English. **[M]**
+4. **faster-whisper anti-hallucination config** — if/when faster-whisper is used: `condition_on_previous_text=False`, VAD, temp ladder. **[S]**
+5. **Summary cache** — `(url_hash, mode, model) → summary` in SQLite to skip re-summarization across episodes. **[S]**
+6. **Vision-LLM OCR ingestion** — optional screenshot/image source → base64 vision call (the OCR piece). **[M]**
+
+**Tests:** integration tests against committed fixtures (subtitle JSON, `<podcast:transcript>` RSS sample); unit tests for `should_translate` + chunker; cache hit/miss. Network calls mocked.
+
+---
+
+## Tranche 5 — Output / TTS upgrades  ·  [Task #6]
+
+1. **Two-host dialogue prompt + persona spec** — port hexu's `daily-briefing-system.md` + `two-host-personas.md` (MIT) into the `conversation` mode prompt (currently inline in planner.py:93-102 / 378-383). **[S]**
+2. **Structured script schema** — `{title, lines:[{speaker, paragraph}]}` as the script-gen→TTS contract (deer-flow/open-notebook); enables transcript-from-artifact + per-line isolation. **[S]**
+3. **Per-line TTS fail-loud** — replace any silent-WAV degradation with explicit failure after retries (deer-flow); **avoid hexu's silent-episode trap**. **[S]**
+4. **edge-tts free tier + OmniVoice local backend** — new render backends behind the existing `render_backend` surface (`RenderBackend` literal in models.py:35); edge-tts = zero-key default, OmniVoice = local voice cloning (hexu `tts/omnivoice.py`, MIT). **[M]**
+5. **Evaluate `esperanto`** (open-notebook, MIT) for multi-LLM + multi-TTS behind one factory vs. hand-rolled backends. Spike first; adopt only if it reduces glue. **[S spike]**
+
+**Tests:** schema contract test (producer + consumer agree); fail-loud raises on synth error (no silent WAV); render-backend registry resolves edge/omnivoice; `esperanto` spike documented.
+
+---
+
+## Tranche 6 — Calendar/task fusion + connectors + cross-cutting (Priority 2)  ·  [Task #7]
+
+1. **Calendar/task fusion** — a planner path/mode that guarantees today's calendar + tasks appear when present (ties to Tranche 3 coverage gate). We already ingest them; this is planning use. **[M]**
+2. **Reddit + Hacker News connectors** — keyless public JSON (condenseit, MIT); add `reddit`/`hackernews` to `SourceType` + handlers in ingest.py. **[S]**
+3. **Gmail metadata-only fetch** — `format=metadata` + snippet, never body (hexu) — privacy-forward; apply to the gmail connector. **[S]**
+4. **No-reply / bulk-sender filter** — `is_no_reply_email()` + domain blocklist before scoring (aomail pattern, reimplement). **[S]**
+5. **Cross-cutting:** anti-padding/anti-repetition prompt directives (AI-news-Automation/news-summarizer); domain→readable-name map (so TTS doesn't read URLs); recency `published_parsed→updated_parsed` fallback. **[S each]**
+
+**Tests:** connector parsing against committed Reddit/HN JSON fixtures; no-reply filter table; domain-map; gmail metadata shaping.
+
+---
+
+## Sequencing & licenses
+
+Execution order: **T1 → T2 → T3 → T4 → T5 → T6** (T1 underpins T2/T4; T2/T3 are Priority 1). Within a tranche, pure-logic tickets first (TDD), then integration.
+
+**License posture (from the audit):** copy freely from MIT/Apache (hexu, condenseit, summarize, deer-flow, open-notebook, AI-Video-Transcriber); **reimplement only** (do not copy code) for AGPL (aomail), GPL (BibiGPT), non-commercial (PageLM), and no-license (inbox-forge, AI-news-Automation, news-summarizer) sources. All "reimplement" tickets above take only the *pattern*, written fresh.
+
+## Out of scope (deferred, with reason)
+
+- **SoulX-Podcast local TTS** — CUDA/Linux-only, unusable on the Mac target; revisit on a Linux GPU or MPS port.
+- **Adopting any external framework wholesale** (LangGraph/deer-flow harness, open-notebook app, hexu as a base) — we keep our architecture; see the audit's strategic verdicts.
