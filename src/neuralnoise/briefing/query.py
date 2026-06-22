@@ -8,6 +8,7 @@ from openai import OpenAI
 
 from neuralnoise.briefing.citations import build_episode_citations, citation_for_item, citation_for_note
 from neuralnoise.briefing.models import BriefingItem, BriefingNote
+from neuralnoise.briefing.preprocessing import strip_llm_artifacts
 
 
 @dataclass
@@ -109,7 +110,7 @@ def synthesize_answer(
         model=model,
         input=prompt,
     )
-    return response.output_text.strip()
+    return strip_llm_artifacts(response.output_text)
 
 
 def _render_synthesis_prompt(question: str, hits: list[ContextHit]) -> str:
