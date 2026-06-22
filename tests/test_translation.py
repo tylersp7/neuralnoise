@@ -11,6 +11,7 @@ from neuralnoise.briefing.translation import (
     chunk_for_translation,
     normalize_lang,
     should_translate,
+    translate_text,
 )
 
 
@@ -68,3 +69,51 @@ def test_chunk_splits_a_long_paragraph_by_sentences():
     chunks = chunk_for_translation(paragraph, max_chars=1000)
     assert len(chunks) > 1
     assert all(len(chunk) <= 1000 for chunk in chunks)
+
+
+# --- translate_text (injectable client) -----------------------------------
+
+class _FakeResponse:
+    def __init__(self, text: str) -> None:
+        self.output_text = text
+
+
+class _FakeResponses:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def create(self, model: str, input: str) -> _FakeResponse:
+        self.calls.append(input)
+        return _FakeResponse(f"EN#{len(self.calls)}")
+
+
+class _FakeClient:
+    def __init__(self) -> None:
+        self.responses = _FakeResponses()
+
+
+def test_translate_text_noop_when_same_language():
+    client = _FakeClient()
+    assert translate_text("hello", "en", "en", client=client) == "hello"
+    assert client.responses.calls == []  # client never called
+
+
+def test_translate_text_calls_client_per_chunk_and_joins():
+    client = _FakeClient()
+    text = "\n\n".join(["A" * 1000] * 6)  # forces multiple chunks at 4000
+    result = translate_text(text, "zh", "en", client=client, max_chars=4000)
+    assert len(client.responses.calls) >= 2  # multiple chunks translated
+    assert result == "\n\n".join(f"EN#{i}" for i in range(1, len(client.responses.calls) + 1))
+
+
+def test_translate_text_strips_llm_artifacts_from_output():
+    class _Closer(_FakeResponses):
+        def create(self, model: str, input: str) -> _FakeResponse:
+            self.calls.append(input)
+            return _FakeResponse("Bonjour translated.\n\nHope this helps!")
+
+    client = _FakeClient()
+    client.responses = _Closer()
+    out = translate_text("Bonjour", "fr", "en", client=client)
+    assert "Hope this helps" not in out
+    assert "Bonjour translated." in out

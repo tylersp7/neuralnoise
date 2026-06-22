@@ -33,6 +33,7 @@ from neuralnoise.briefing.ingest import (
     score_items,
     write_ingest_report,
 )
+from neuralnoise.briefing.blueprints import coverage_gaps
 from neuralnoise.briefing.models import BriefingNote
 from neuralnoise.briefing.planner import build_episode_plan, write_episode_artifacts
 from neuralnoise.briefing.preferences import PreferenceProfile, Rating, build_profile
@@ -278,6 +279,9 @@ def run(
     items, ingest_report = ingest_sources_with_report(config, profile=profile)
     notes = [note_from_row(config.id, row) for row in store.list_notes(config.id, limit=config.max_notes)]
     episode = build_episode_plan(config, items, notes=notes)
+
+    for gap in coverage_gaps(config.template, episode.items, items):
+        typer.echo(f"⚠ coverage gap: {gap}")
 
     if dry_run:
         typer.echo(episode.content_markdown)

@@ -252,6 +252,20 @@ output_dir = "{tmp_path / "out"}"
     assert len(store.list_ratings("daily")) == 1
 
 
+def test_summary_cache_roundtrip_and_key(tmp_path: Path):
+    from neuralnoise.briefing.storage import summary_cache_key
+
+    store = BriefingStore(tmp_path / "c.sqlite3")
+    store.init()
+    key = summary_cache_key("https://example.com/x", "digest", "gpt-4o-mini")
+    assert store.get_cached_summary("daily", key) is None
+    store.set_cached_summary("daily", key, "cached summary text")
+    assert store.get_cached_summary("daily", key) == "cached summary text"
+    # Same inputs -> same key; a different model -> different key.
+    assert key == summary_cache_key("https://example.com/x", "digest", "gpt-4o-mini")
+    assert key != summary_cache_key("https://example.com/x", "digest", "gpt-4o")
+
+
 def test_cli_rate_unknown_item_errors(tmp_path: Path):
     config_path = tmp_path / "briefing.toml"
     config_path.write_text(

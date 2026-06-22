@@ -11,9 +11,14 @@ from __future__ import annotations
 
 import re
 
-from neuralnoise.briefing.preprocessing import split_into_sentences
+from neuralnoise.briefing.preprocessing import split_into_sentences, strip_llm_artifacts
 
-__all__ = ["normalize_lang", "should_translate", "chunk_for_translation"]
+__all__ = [
+    "normalize_lang",
+    "should_translate",
+    "chunk_for_translation",
+    "translate_text",
+]
 
 _PARAGRAPH = re.compile(r"\n\s*\n")
 
@@ -67,3 +72,53 @@ def chunk_for_translation(text: str, max_chars: int = 4000) -> list[str]:
     if current:
         chunks.append(current)
     return chunks
+
+
+def _translation_prompt(
+    chunk: str, source_lang: str, target_lang: str, part: int, total: int
+) -> str:
+    position = f" (part {part} of {total})" if total > 1 else ""
+    return (
+        f"Translate the following text from {source_lang} into {target_lang}{position}.\n"
+        "Preserve Markdown, proper nouns, and named entities in their original form. "
+        "Do not add preamble, notes, or commentary — output only the translation.\n\n"
+        f"{chunk}"
+    )
+
+
+def translate_text(
+    text: str,
+    source_lang: str | None,
+    target_lang: str = "en",
+    *,
+    client: object | None = None,
+    model: str = "gpt-4o-mini",
+    max_chars: int = 4000,
+) -> str:
+    """Translate ``text`` to ``target_lang`` via chunked LLM calls.
+
+    Returns the original text unchanged when translation isn't needed
+    (``should_translate`` is False). ``client`` is an OpenAI-style client
+    exposing ``responses.create(model=..., input=...) -> obj.output_text``;
+    injected for tests, lazily constructed otherwise.
+    """
+    if not should_translate(source_lang, target_lang):
+        return text
+
+    chunks = chunk_for_translation(text, max_chars=max_chars)
+    if not chunks:
+        return text
+
+    if client is None:
+        from openai import OpenAI
+
+        client = OpenAI()
+
+    translated: list[str] = []
+    for index, chunk in enumerate(chunks, start=1):
+        prompt = _translation_prompt(
+            chunk, source_lang or "", target_lang, index, len(chunks)
+        )
+        response = client.responses.create(model=model, input=prompt)
+        translated.append(strip_llm_artifacts(response.output_text))
+    return "\n\n".join(translated)

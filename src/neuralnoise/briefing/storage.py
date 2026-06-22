@@ -73,6 +73,13 @@ CREATE TABLE IF NOT EXISTS ratings (
     signal TEXT NOT NULL DEFAULT 'explicit',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS summary_cache (
+    cache_key TEXT PRIMARY KEY,
+    briefing_id TEXT NOT NULL DEFAULT 'default',
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 MIGRATIONS = {
@@ -351,6 +358,28 @@ class BriefingStore:
             for row in rows
         ]
 
+    def get_cached_summary(self, briefing_id: str, cache_key: str) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT summary FROM summary_cache WHERE briefing_id = ? AND cache_key = ?",
+                (briefing_id, cache_key),
+            ).fetchone()
+        return str(row["summary"]) if row else None
+
+    def set_cached_summary(self, briefing_id: str, cache_key: str, summary: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO summary_cache (cache_key, briefing_id, summary)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    summary = excluded.summary,
+                    briefing_id = excluded.briefing_id,
+                    created_at = CURRENT_TIMESTAMP
+                """,
+                (cache_key, briefing_id, summary),
+            )
+
     def _apply_migrations(self, conn: sqlite3.Connection) -> None:
         for table, migrations in MIGRATIONS.items():
             columns = {
@@ -380,6 +409,15 @@ def _item_row(briefing_id: str, item: BriefingItem) -> tuple:
 
 def _scoped_id(briefing_id: str, local_id: str) -> str:
     return f"{briefing_id}:{local_id}"
+
+
+def summary_cache_key(url: str, mode: str, model: str) -> str:
+    """Cache key for a generated summary, scoped to the params that change it
+    (url + mode + model) — BibiGPT/news-summarizer pattern."""
+    import hashlib
+
+    digest = hashlib.sha256(f"{url}\n{mode}\n{model}".encode("utf-8")).hexdigest()
+    return digest[:32]
 
 
 def display_note_id(briefing_id: str, scoped_id: str) -> str:

@@ -90,6 +90,18 @@ def test_coverage_gaps_only_apply_to_digest_and_conversation():
     assert coverage_gaps("deep-dive", [], available) == []
 
 
+def test_digest_selection_excludes_calendar_then_gap_is_flagged():
+    # End-to-end: max_items=1 digest selects the news item, drops the calendar
+    # item, and coverage_gaps surfaces the omission.
+    config = BriefingConfig(id="d", template="digest", max_items=1)
+    news = _item("n", source_id="news", source_label="News", category="news")
+    cal = _item("c", source_id="today-calendar", source_label="Calendar", category="calendar")
+    plan = build_episode_plan(config, [news, cal])
+    assert [item.id for item in plan.items] == ["n"]
+    gaps = coverage_gaps(config.template, plan.items, [news, cal])
+    assert any("calendar" in g.lower() for g in gaps)
+
+
 # --- item_kind ------------------------------------------------------------
 
 def test_item_kind_classification():
