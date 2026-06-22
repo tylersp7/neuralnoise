@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import types
 
+import pytest
 from typer.testing import CliRunner
 
 from neuralnoise.briefing.cli import app as brief_app
@@ -428,8 +429,12 @@ def test_media_source_ingest_transcribes_when_no_sidecar(monkeypatch, tmp_path: 
     media_file = tmp_path / "voice.mp4"
     media_file.write_bytes(b"fake video")
     monkeypatch.setattr(
-        "neuralnoise.briefing.ingest._extract_media_transcript",
-        lambda path, provider="auto": "Transcript from media connector about render quality.",
+        "neuralnoise.briefing.ingest._read_or_resume_media_transcript_cache",
+        lambda cache_dir, source_id, media_path, provider, fingerprint: (
+            "Transcript from media connector about render quality.",
+            False,
+            ["media transcribed"],
+        ),
     )
 
     config_path = tmp_path / "briefing.toml"
@@ -467,6 +472,146 @@ enabled = true
     assert len(items) == 1
     assert "Transcript from media connector" in items[0].content
     assert items[0].score > 1.0
+
+
+def test_media_source_ingest_resumes_failed_transcript_job(monkeypatch, tmp_path: Path):
+    media_file = tmp_path / "voice.mp4"
+    media_file.write_bytes(b"fake video")
+    extract_calls: list[str] = []
+    transcribe_calls: list[str] = []
+
+    def fake_extract(path: Path, output_path: Path | None = None):
+        assert output_path is not None
+        extract_calls.append(str(output_path))
+        output_path.write_bytes(b"fake audio")
+        return output_path
+
+    class _FailOnce:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(
+            self,
+            audio_path: Path,
+            provider: str,
+            transcript_path: Path | None = None,
+        ):
+            self.calls += 1
+            transcribe_calls.append(str(audio_path))
+            if self.calls == 1:
+                raise RuntimeError("temporary transcription failure")
+            assert transcript_path is not None
+            transcript_path.write_text("Recovered transcript text.", encoding="utf-8")
+            return "Recovered transcript text."
+
+    fail_once = _FailOnce()
+    monkeypatch.setattr("neuralnoise.briefing.ingest._extract_audio_track", fake_extract)
+    monkeypatch.setattr("neuralnoise.briefing.ingest._resolve_transcription_provider", lambda provider: "local")
+    monkeypatch.setattr("neuralnoise.briefing.ingest._transcribe_media_job", fail_once)
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "media"
+name = "Media Brief"
+description = "Media workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+cache_dir = "{tmp_path / "cache"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "voice"
+type = "media"
+label = "Voice memo"
+path = "{media_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+
+    with pytest.raises(RuntimeError, match="temporary transcription failure"):
+        ingest_sources(config)
+
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert "Recovered transcript text." in items[0].content
+    assert len(extract_calls) == 1
+    assert len(transcribe_calls) == 2
+    job_path = tmp_path / "cache" / "media_jobs" / "voice" / "job.json"
+    transcript_path = tmp_path / "cache" / "media_jobs" / "voice" / "transcript.txt"
+    assert job_path.exists()
+    assert transcript_path.exists()
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    assert job["status"] == "completed"
+    assert job["attempts"] == 2
+
+
+def test_media_source_ingest_uses_completed_transcript_job_cache(monkeypatch, tmp_path: Path):
+    media_file = tmp_path / "voice.mp4"
+    media_file.write_bytes(b"fake video")
+    extract_calls: list[str] = []
+
+    def fake_extract(path: Path, output_path: Path | None = None):
+        extract_calls.append(str(output_path))
+        assert output_path is not None
+        output_path.write_bytes(b"fake audio")
+        return output_path
+
+    transcribe_calls: list[str] = []
+
+    def fake_transcribe(audio_path: Path, provider: str, transcript_path: Path | None = None):
+        transcribe_calls.append(str(audio_path))
+        assert transcript_path is not None
+        transcript_path.write_text("Cached transcript text.", encoding="utf-8")
+        return "Cached transcript text."
+
+    monkeypatch.setattr("neuralnoise.briefing.ingest._extract_audio_track", fake_extract)
+    monkeypatch.setattr("neuralnoise.briefing.ingest._resolve_transcription_provider", lambda provider: "local")
+    monkeypatch.setattr("neuralnoise.briefing.ingest._transcribe_media_job", fake_transcribe)
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "media"
+name = "Media Brief"
+description = "Media workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+cache_dir = "{tmp_path / "cache"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "voice"
+type = "media"
+label = "Voice memo"
+path = "{media_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    first_items = ingest_sources(config)
+    second_items = ingest_sources(config)
+
+    assert len(first_items) == 1
+    assert len(second_items) == 1
+    assert len(extract_calls) == 1
+    assert len(transcribe_calls) == 1
 
 
 def test_gmail_source_ingest(monkeypatch, tmp_path: Path):

@@ -124,7 +124,7 @@ Rendered briefings now also emit `render_validation.json`, which records whether
 3. Add source-level deduplication and stronger ranking.
    Basic overlap dedupe now exists, but ranking is still shallow. Add stronger freshness decay, source diversity balancing, and optional LLM reranking behind a flag.
 4. Add richer transcript/media connectors.
-   Local transcript files, local documents, YouTube transcript URLs, and local media files now work. Media transcription can now use local `whisper` CLI or OpenAI fallback. The next gap is deeper native/local ASR options, resumable preprocessing, OCR/slide extraction, cleanup, and translation beyond the current sidecar-or-transcribe path.
+   Local transcript files, local documents, YouTube transcript URLs, and local media files now work. Media transcription can now use local `whisper` CLI or OpenAI fallback, and media jobs now persist resumable extracted-audio/transcript state in the local cache. The next gap is deeper native/local ASR options, OCR/slide extraction, cleanup, and translation beyond the current sidecar-or-transcribe path.
 
 ### Medium Priority
 

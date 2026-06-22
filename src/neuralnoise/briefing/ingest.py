@@ -71,6 +71,24 @@ def write_ingest_report(report: IngestReport, path: Path) -> Path:
     return path
 
 
+@dataclass
+class MediaTranscriptJob:
+    source_id: str
+    fingerprint: str
+    provider: str
+    media_path: str
+    audio_path: str
+    transcript_path: str
+    status: str
+    attempts: int
+    started_at: str
+    updated_at: str
+    error: str | None = None
+
+    def as_json(self) -> dict[str, object]:
+        return asdict(self)
+
+
 def ingest_sources(config: BriefingConfig) -> list[BriefingItem]:
     items, _report = ingest_sources_with_report(config)
     return items
@@ -470,14 +488,14 @@ def _ingest_media(
         details = [f"sidecar transcript {sidecar.name}"]
     else:
         fingerprint = f"{path.stat().st_mtime_ns}:{path.stat().st_size}:{provider}"
-        transcript, cached = _read_or_compute_text_cache(
-            cache_dir,
-            namespace="media",
-            key=source.id,
+        transcript, cached, job_details = _read_or_resume_media_transcript_cache(
+            cache_dir=cache_dir,
+            source_id=source.id,
+            media_path=path,
+            provider=provider,
             fingerprint=fingerprint,
-            compute=lambda: _extract_media_transcript(path, provider=provider),
         )
-        details = ["media transcript cache hit" if cached else "media transcribed"]
+        details = job_details
 
     content = clean_untrusted_text(transcript)
     if not content:
@@ -1094,9 +1112,22 @@ def _extract_media_transcript(
             audio_path.unlink()
 
 
-def _extract_audio_track(path: Path) -> Path:
-    with NamedTemporaryFile(delete=False, suffix=".mp3") as handle:
-        output_path = Path(handle.name)
+def _transcribe_media_job(
+    audio_path: Path,
+    provider: Literal["local", "openai"],
+    transcript_path: Path,
+) -> str:
+    if provider == "local":
+        return _transcribe_media_local(audio_path, transcript_path=transcript_path)
+    return _transcribe_media_openai(audio_path, transcript_path=transcript_path)
+
+
+def _extract_audio_track(path: Path, output_path: Path | None = None) -> Path:
+    if output_path is None:
+        with NamedTemporaryFile(delete=False, suffix=".mp3") as handle:
+            output_path = Path(handle.name)
+    else:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         subprocess.run(
             [
@@ -1144,7 +1175,7 @@ def _local_whisper_available() -> bool:
     return shutil.which("whisper") is not None
 
 
-def _transcribe_media_local(audio_path: Path) -> str:
+def _transcribe_media_local(audio_path: Path, transcript_path: Path | None = None) -> str:
     output_dir = audio_path.parent
     try:
         subprocess.run(
@@ -1166,17 +1197,21 @@ def _transcribe_media_local(audio_path: Path) -> str:
         raise RuntimeError("Whisper CLI is required for local media transcription.") from exc
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"Whisper CLI failed to transcribe {audio_path}") from exc
-    transcript_path = output_dir / f"{audio_path.stem}.txt"
-    if not transcript_path.exists():
+    generated_path = output_dir / f"{audio_path.stem}.txt"
+    if not generated_path.exists():
         raise RuntimeError("Whisper CLI did not produce a transcript file.")
+    text = generated_path.read_text(encoding="utf-8").strip()
+    if transcript_path is not None:
+        transcript_path.parent.mkdir(parents=True, exist_ok=True)
+        transcript_path.write_text(text, encoding="utf-8")
     try:
-        return transcript_path.read_text(encoding="utf-8").strip()
+        return text
     finally:
-        if transcript_path.exists():
-            transcript_path.unlink()
+        if generated_path.exists():
+            generated_path.unlink()
 
 
-def _transcribe_media_openai(audio_path: Path) -> str:
+def _transcribe_media_openai(audio_path: Path, transcript_path: Path | None = None) -> str:
     client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
     with audio_path.open("rb") as audio_file:
         transcript = client.audio.transcriptions.create(
@@ -1186,6 +1221,9 @@ def _transcribe_media_openai(audio_path: Path) -> str:
     text = getattr(transcript, "text", None)
     if not isinstance(text, str) or not text.strip():
         raise RuntimeError("Media transcription returned no text.")
+    if transcript_path is not None:
+        transcript_path.parent.mkdir(parents=True, exist_ok=True)
+        transcript_path.write_text(text, encoding="utf-8")
     return text
 
 
@@ -1379,6 +1417,102 @@ def _read_or_compute_text_cache(
         encoding="utf-8",
     )
     return text, False
+
+
+def _read_or_resume_media_transcript_cache(
+    cache_dir: Path,
+    source_id: str,
+    media_path: Path,
+    provider: TranscriptionProvider,
+    fingerprint: str,
+) -> tuple[str, bool, list[str]]:
+    selected_provider = _resolve_transcription_provider(provider)
+    job_root = cache_dir / "media_jobs" / _safe_cache_key(source_id)
+    audio_path = job_root / "audio.mp3"
+    transcript_path = job_root / "transcript.txt"
+    state_path = job_root / "job.json"
+    job_root.mkdir(parents=True, exist_ok=True)
+
+    existing_job = _read_media_transcript_job(state_path)
+    if (
+        existing_job is not None
+        and existing_job.fingerprint == fingerprint
+        and existing_job.status == "completed"
+        and transcript_path.exists()
+    ):
+        return transcript_path.read_text(encoding="utf-8"), True, ["media transcript cache hit", "resumed completed transcript job"]
+
+    resumed_existing = (
+        existing_job is not None
+        and existing_job.fingerprint == fingerprint
+        and existing_job.status in {"running", "failed"}
+    )
+    attempts = (existing_job.attempts if resumed_existing and existing_job is not None else 0) + 1
+    now = datetime.now(timezone.utc).isoformat()
+    job = MediaTranscriptJob(
+        source_id=source_id,
+        fingerprint=fingerprint,
+        provider=selected_provider,
+        media_path=str(media_path),
+        audio_path=str(audio_path),
+        transcript_path=str(transcript_path),
+        status="running",
+        attempts=attempts,
+        started_at=existing_job.started_at if resumed_existing and existing_job is not None else now,
+        updated_at=now,
+        error=None,
+    )
+    _write_media_transcript_job(state_path, job)
+
+    try:
+        if not audio_path.exists():
+            _extract_audio_track(media_path, output_path=audio_path)
+        text = _transcribe_media_job(
+            audio_path,
+            provider=selected_provider,
+            transcript_path=transcript_path,
+        )
+        transcript = str(text or "").strip()
+        if not transcript_path.exists():
+            transcript_path.write_text(transcript, encoding="utf-8")
+        completed = MediaTranscriptJob(
+            **{
+                **job.as_json(),
+                "status": "completed",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "error": None,
+            }
+        )
+        _write_media_transcript_job(state_path, completed)
+        details = ["media transcribed"]
+        if resumed_existing:
+            details.append("resumed prior transcript job")
+        return transcript, False, details
+    except Exception as exc:
+        failed = MediaTranscriptJob(
+            **{
+                **job.as_json(),
+                "status": "failed",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "error": str(exc),
+            }
+        )
+        _write_media_transcript_job(state_path, failed)
+        raise
+
+
+def _read_media_transcript_job(path: Path) -> MediaTranscriptJob | None:
+    if not path.exists():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        return None
+    return MediaTranscriptJob(**payload)
+
+
+def _write_media_transcript_job(path: Path, job: MediaTranscriptJob) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(job.as_json(), indent=2), encoding="utf-8")
 
 
 def _safe_cache_key(value: str) -> str:

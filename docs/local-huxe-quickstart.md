@@ -91,6 +91,8 @@ Set `briefing.media_transcription_provider` to control fallback behavior:
 - `local` requires the `whisper` CLI
 - `openai` requires `OPENAI_API_KEY`
 
+For non-sidecar media, transcript jobs are now resumable. The workflow persists extracted audio, transcript output, and job state under `.neuralnoise/cache/media_jobs/`, so a failed or interrupted transcription can retry from the cached job artifacts instead of reprocessing the source media from scratch.
+
 Use the preflight check to confirm the chosen path before a scheduled run:
 
 ```bash
