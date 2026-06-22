@@ -1,7 +1,7 @@
 # Task
 
-Please summarize the content of the file ${content_path} to extract key information. Don't miss
-important details. Only process this file, nothing else.
+Please summarize the provided source content to extract key information. Don't miss
+important details. Only process this content, nothing else.
 
 Make sure to keep the content in the context variables!
 
@@ -21,3 +21,9 @@ ${show}
 ## Speakers
 
 ${speakers}
+
+# Source content
+
+<content>
+${content}
+</content>

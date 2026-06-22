@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+SourceType = Literal[
+    "rss",
+    "manual",
+    "imap",
+    "transcript",
+    "youtube",
+    "document",
+    "media",
+    "google_news",
+    "github_releases",
+    "website",
+    "gmail",
+    "google_calendar",
+    "google_tasks",
+]
+BriefingTemplate = Literal[
+    "digest",
+    "deep-dive",
+    "compare",
+    "study-notes",
+    "conversation",
+]
+RenderProfile = Literal["balanced", "fast", "hq"]
+TranscriptionProvider = Literal["auto", "openai", "local"]
+EmailSummaryMode = Literal["full", "key-points", "action-items", "sender-digest"]
+RenderBackend = Literal["neuralnoise"]
+
+
+class BriefingSource(BaseModel):
+    id: str
+    type: SourceType
+    label: str
+    url: str | None = None
+    path: Path | None = None
+    host: str | None = None
+    port: int = 993
+    username_env: str | None = None
+    password_env: str | None = None
+    oauth_client_secret_path: Path | None = None
+    oauth_token_path: Path | None = None
+    mailbox: str = "INBOX"
+    calendar_id: str = "primary"
+    task_list_id: str = "@default"
+    search: str = "UNSEEN"
+    max_messages: int = Field(default=25, ge=1, le=200)
+    max_events: int = Field(default=25, ge=1, le=200)
+    max_tasks: int = Field(default=25, ge=1, le=200)
+    from_allowlist: list[str] = Field(default_factory=list)
+    from_blocklist: list[str] = Field(default_factory=list)
+    query: str | None = None
+    category: str | None = None
+    highlight_terms: list[str] = Field(default_factory=list)
+    hide_terms: list[str] = Field(default_factory=list)
+    recency_hours: int | None = Field(default=None, ge=1, le=24 * 30)
+    email_summary_mode: EmailSummaryMode = "full"
+    weight: float = 1.0
+    enabled: bool = True
+
+
+class InterestProfile(BaseModel):
+    include: list[str] = Field(default_factory=list)
+    exclude: list[str] = Field(default_factory=list)
+
+
+class BriefingConfig(BaseModel):
+    id: str = "default"
+    name: str = "Local Daily Brief"
+    description: str = "A private local audio briefing workspace."
+    timezone: str = "America/Denver"
+    template: BriefingTemplate = "digest"
+    max_items: int = Field(default=12, ge=1, le=50)
+    max_notes: int = Field(default=5, ge=0, le=20)
+    stale_after_hours: int = Field(default=72, ge=1, le=24 * 30)
+    news_recency_hours: int = Field(default=72, ge=1, le=24 * 30)
+    source_diversity_penalty: float = Field(default=0.35, ge=0.0, le=5.0)
+    render_backend: RenderBackend = "neuralnoise"
+    default_render_profile: RenderProfile = "balanced"
+    media_transcription_provider: TranscriptionProvider = "auto"
+    database_path: Path = Path(".neuralnoise/briefing.sqlite3")
+    cache_dir: Path = Path(".neuralnoise/cache")
+    output_dir: Path = Path("output/briefings")
+    feed_path: Path = Path("output/briefings/feed.xml")
+    feed_base_url: str = "http://127.0.0.1:8787"
+    interests: InterestProfile = Field(default_factory=InterestProfile)
+    sources: list[BriefingSource] = Field(default_factory=list)
+
+
+class BriefingItem(BaseModel):
+    id: str
+    source_id: str
+    source_label: str
+    title: str
+    url: str | None = None
+    content: str
+    published_at: datetime | None = None
+    fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    score: float = 0.0
+    score_reasons: list[str] = Field(default_factory=list)
+    category: str | None = None
+
+
+class BriefingCitation(BaseModel):
+    label: str
+    kind: Literal["note", "item"]
+    reference_id: str
+    title: str
+    locator: str | None = None
+    source_label: str | None = None
+    url: str | None = None
+    snippet: str | None = None
+
+
+class EpisodePlan(BaseModel):
+    name: str
+    title: str
+    template: BriefingTemplate
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    items: list[BriefingItem]
+    notes: list["BriefingNote"] = Field(default_factory=list)
+    citations: list[BriefingCitation] = Field(default_factory=list)
+    blueprint: list[str] = Field(default_factory=list)
+    content_markdown: str
+
+
+class BriefingNote(BaseModel):
+    id: str
+    title: str
+    content: str
+    tags: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

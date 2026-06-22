@@ -18,6 +18,7 @@ def generate_podcast_episode(
     config_path: str | Path | None = None,
     format: Literal["wav", "mp3", "ogg"] = "wav",
     only_script: bool = False,
+    render_profile: Literal["balanced", "fast", "hq"] = "balanced",
 ) -> AudioSegment | None:
     """Generate a podcast episode from a given content.
 
@@ -41,6 +42,8 @@ def generate_podcast_episode(
 
     if not config:
         raise ValueError("No studio configuration provided")
+
+    config = _apply_render_profile(config, render_profile)
 
     studio = PodcastStudio(work_dir=output_dir, config=config)
 
@@ -71,3 +74,21 @@ def generate_podcast_episode(
     logger.info("✅  Podcast generation complete")
 
     return podcast
+
+
+def _apply_render_profile(
+    config: StudioConfig,
+    render_profile: Literal["balanced", "fast", "hq"],
+) -> StudioConfig:
+    if render_profile == "balanced":
+        return config
+
+    speakers = {}
+    for speaker_id, speaker in config.speakers.items():
+        settings = speaker.settings
+        if settings.provider == "openai":
+            voice_model = "tts-1" if render_profile == "fast" else "tts-1-hd"
+            settings = settings.model_copy(update={"voice_model": voice_model})
+        speakers[speaker_id] = speaker.model_copy(update={"settings": settings})
+
+    return config.model_copy(update={"speakers": speakers})

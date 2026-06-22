@@ -1,0 +1,2452 @@
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+import json
+from pathlib import Path
+import sys
+import types
+
+from typer.testing import CliRunner
+
+from neuralnoise.briefing.cli import app as brief_app
+from neuralnoise.briefing.config import load_config, write_starter_config
+from neuralnoise.briefing.feed import publish_feed
+from neuralnoise.briefing.ingest import (
+    _resolve_transcription_provider,
+    dedupe_items,
+    email_message_to_item,
+    ingest_sources,
+    write_ingest_report,
+)
+from neuralnoise.briefing.render_backend import (
+    NeuralNoiseRenderBackend,
+    validate_studio_config_path,
+)
+from neuralnoise.briefing.models import BriefingItem, BriefingNote, BriefingSource
+from neuralnoise.briefing.planner import build_episode_plan, write_episode_artifacts
+from neuralnoise.briefing.query import render_context_report, search_briefing_context
+from neuralnoise.briefing.reporting import (
+    write_citation_appendix,
+    write_episode_html,
+    write_episode_packet,
+)
+from neuralnoise.briefing.rendering import copy_rendered_artifacts, write_transcript_markdown
+from neuralnoise.briefing.source_status import summarize_source_status
+from neuralnoise.briefing.storage import BriefingStore, note_from_row
+from neuralnoise.briefing.validation import (
+    validate_rendered_script_citations,
+    write_validation_report,
+)
+from neuralnoise.models import Show, Speaker, SpeakerSettings, StudioConfig
+from neuralnoise.studio.generate import _apply_render_profile
+
+runner = CliRunner()
+
+
+def _write_basic_config(tmp_path: Path, template: str = "digest") -> Path:
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+template = "{template}"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    return config_path
+
+
+def test_briefing_manual_source_roundtrip(tmp_path: Path):
+    manual_dir = tmp_path / "briefing_sources"
+    manual_dir.mkdir()
+    manual_file = manual_dir / "manual.md"
+    manual_file.write_text(
+        "OpenAI agents and local podcast briefings are the important topic.",
+        encoding="utf-8",
+    )
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "product-research"
+name = "Test Brief"
+description = "Research workflow and podcast notes."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["openai", "agents"]
+exclude = ["celebrity"]
+
+[[sources]]
+id = "manual"
+type = "manual"
+label = "Manual"
+path = "{manual_file}"
+weight = 1.5
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert items[0].score > 1.5
+    assert "openai" in " ".join(items[0].score_reasons)
+
+    store = BriefingStore(config.database_path)
+    store.init()
+    store.upsert_sources(config.id, config.sources)
+    store.upsert_items(config.id, items)
+
+    store.add_note(
+        config.id,
+        BriefingNote(
+            id="thesis",
+            title="Working thesis",
+            content="Focus the briefing on agent workflows and concrete product moves.",
+            tags=["strategy", "agents"],
+        ),
+    )
+    notes = [note_from_row(config.id, row) for row in store.list_notes(config.id)]
+
+    episode = build_episode_plan(config, items, notes=notes)
+    store.save_episode(config.id, episode)
+    episode_dir = write_episode_artifacts(config, episode)
+    (episode_dir / "output.mp3").write_bytes(b"fake mp3")
+    feed_path = publish_feed(config, store)
+
+    assert "Test Brief" in episode.title
+    assert episode.name.startswith("product-research-briefing-")
+    assert "Saved Notes" in episode.content_markdown
+    assert "Manual" in episode.content_markdown
+    feed_xml = feed_path.read_text(encoding="utf-8")
+    manifest = json.loads((episode_dir / "manifest.json").read_text(encoding="utf-8"))
+    appendix = write_citation_appendix(episode, episode_dir / "citation_appendix.md")
+    assert "<rss version=\"2.0\">" in feed_xml
+    assert "<enclosure" in feed_xml
+    assert "audio/mpeg" in feed_xml
+    assert manifest["citations"][0]["label"] == "N1"
+    assert manifest["citations"][1]["label"] == "S1"
+    assert "[N1]" in episode.content_markdown
+    assert "[S1]" in episode.content_markdown
+    assert appendix.exists()
+    appendix_text = appendix.read_text(encoding="utf-8")
+    assert "Render validation: Not run" in appendix_text
+    assert "### [N1] Working thesis" in appendix_text
+    assert "### [S1] Manual" in appendix_text
+    packet = write_episode_packet(episode, episode_dir / "episode_packet.md")
+    assert packet.exists()
+
+
+def test_write_starter_config(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    assert write_starter_config(config_path)
+    assert config_path.exists()
+    assert 'id = "default"' in config_path.read_text(encoding="utf-8")
+    assert 'template = "digest"' in config_path.read_text(encoding="utf-8")
+    assert not write_starter_config(config_path)
+
+
+def test_email_message_to_item_respects_sender_filters():
+    source = BriefingSource(
+        id="email",
+        type="imap",
+        label="Email",
+        host="imap.example.com",
+        username_env="NN_USER",
+        password_env="NN_PASS",
+        from_allowlist=["example.com"],
+        from_blocklist=["blocked@example.com"],
+    )
+    message = EmailMessage()
+    message["From"] = "Agent News <news@example.com>"
+    message["Subject"] = "OpenAI agents update"
+    message["Date"] = "Tue, 26 May 2026 08:00:00 +0000"
+    message["Message-ID"] = "<message-1@example.com>"
+    message.set_content("New local audio briefing agent workflow shipped.")
+
+    item = email_message_to_item(source, message)
+
+    assert item is not None
+    assert item.source_id == "email"
+    assert item.title == "OpenAI agents update"
+    assert "local audio briefing" in item.content
+
+    blocked = EmailMessage()
+    blocked["From"] = "Blocked <blocked@example.com>"
+    blocked["Subject"] = "Ignore me"
+    blocked.set_content("This should not be ingested.")
+
+    assert email_message_to_item(source, blocked) is None
+
+
+def test_copy_rendered_artifacts(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source_dir = tmp_path / "output" / "briefing-episode"
+    source_dir.mkdir(parents=True)
+    (source_dir / "script.json").write_text("{}", encoding="utf-8")
+    (source_dir / "output.mp3").write_bytes(b"fake mp3")
+
+    episode_dir = tmp_path / "output" / "briefings" / "briefing-episode"
+    copied = copy_rendered_artifacts("briefing-episode", episode_dir)
+
+    assert episode_dir.joinpath("script.json").exists()
+    assert episode_dir.joinpath("output.mp3").exists()
+    assert len(copied) == 2
+
+
+def test_write_transcript_markdown(tmp_path: Path):
+    script_path = tmp_path / "script.json"
+    script_path.write_text(
+        json.dumps(
+            {
+                "sections": {
+                    "1": {
+                        "section_title": "Intro",
+                        "segments": [
+                            {"speaker": "speaker1", "content": "Hello [N1]."},
+                            {"speaker": "speaker2", "content": "World [S1]."},
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    transcript_path = write_transcript_markdown(script_path, tmp_path / "transcript.md")
+
+    assert transcript_path is not None
+    transcript = transcript_path.read_text(encoding="utf-8")
+    assert "# Rendered Transcript" in transcript
+    assert "**speaker1**: Hello [N1]." in transcript
+
+
+def test_transcript_source_ingest(tmp_path: Path):
+    transcript_file = tmp_path / "meeting.srt"
+    transcript_file.write_text(
+        """1
+00:00:00,000 --> 00:00:02,000
+Hello team.
+
+2
+00:00:02,500 --> 00:00:04,000
+Today we review the roadmap.
+""",
+        encoding="utf-8",
+    )
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "transcripts"
+name = "Transcript Brief"
+description = "Transcript-first workflow."
+timezone = "America/Denver"
+template = "deep-dive"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["roadmap"]
+exclude = []
+
+[[sources]]
+id = "meeting"
+type = "transcript"
+label = "Meeting transcript"
+path = "{transcript_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert "00:00" not in items[0].content
+    assert "Today we review the roadmap." in items[0].content
+    assert items[0].score > 1.0
+
+
+def test_document_source_ingest(tmp_path: Path):
+    document_file = tmp_path / "strategy.md"
+    document_file.write_text(
+        "# Strategy\nFocus on transcript ingestion and render quality.",
+        encoding="utf-8",
+    )
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "docs"
+name = "Document Brief"
+description = "Document workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["transcript"]
+exclude = []
+
+[[sources]]
+id = "strategy"
+type = "document"
+label = "Strategy document"
+path = "{document_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert "render quality" in items[0].content
+    assert items[0].title == "Strategy"
+
+
+def test_youtube_source_ingest(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(
+        "neuralnoise.briefing.ingest._extract_youtube_transcript",
+        lambda video_id: "Clip one.\nClip two about agents.",
+    )
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "yt"
+name = "YouTube Brief"
+description = "YouTube workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["agents"]
+exclude = []
+
+[[sources]]
+id = "video"
+type = "youtube"
+label = "YouTube transcript"
+url = "https://www.youtube.com/watch?v=abc123xyz99"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert items[0].url == "https://www.youtube.com/watch?v=abc123xyz99"
+    assert items[0].title == "YouTube abc123xyz99"
+    assert "Clip two about agents." in items[0].content
+    assert items[0].score > 1.0
+
+
+def test_media_source_ingest_uses_sidecar(tmp_path: Path):
+    media_file = tmp_path / "voice.m4a"
+    media_file.write_bytes(b"fake audio")
+    sidecar = tmp_path / "voice.srt"
+    sidecar.write_text(
+        """1
+00:00:00,000 --> 00:00:02,000
+Voice memo about local scheduling.
+""",
+        encoding="utf-8",
+    )
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "media"
+name = "Media Brief"
+description = "Media workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["scheduling"]
+exclude = []
+
+[[sources]]
+id = "voice"
+type = "media"
+label = "Voice memo"
+path = "{media_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert "Voice memo about local scheduling." in items[0].content
+
+
+def test_media_source_ingest_transcribes_when_no_sidecar(monkeypatch, tmp_path: Path):
+    media_file = tmp_path / "voice.mp4"
+    media_file.write_bytes(b"fake video")
+    monkeypatch.setattr(
+        "neuralnoise.briefing.ingest._extract_media_transcript",
+        lambda path, provider="auto": "Transcript from media connector about render quality.",
+    )
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "media"
+name = "Media Brief"
+description = "Media workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 3
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["render"]
+exclude = []
+
+[[sources]]
+id = "voice"
+type = "media"
+label = "Voice memo"
+path = "{media_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert "Transcript from media connector" in items[0].content
+    assert items[0].score > 1.0
+
+
+def test_gmail_source_ingest(monkeypatch, tmp_path: Path):
+    class _Exec:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def execute(self):
+            return self._payload
+
+    class _Messages:
+        def list(self, **_kwargs):
+            return _Exec({"messages": [{"id": "m1"}]})
+
+        def get(self, **_kwargs):
+            return _Exec(
+                {
+                    "id": "m1",
+                    "internalDate": str(int(datetime.now(tz=timezone.utc).timestamp() * 1000)),
+                    "snippet": "Launch update and next steps.",
+                    "labelIds": ["IMPORTANT"],
+                    "payload": {
+                        "headers": [
+                            {"name": "Subject", "value": "Launch update"},
+                            {"name": "From", "value": "A Person <a@example.com>"},
+                            {"name": "Date", "value": "Tue, 26 May 2026 08:00:00 +0000"},
+                        ]
+                    },
+                }
+            )
+
+    class _Users:
+        def messages(self):
+            return _Messages()
+
+    class _Service:
+        def users(self):
+            return _Users()
+
+    monkeypatch.setattr("neuralnoise.briefing.ingest._load_google_credentials", lambda source, scopes: object())
+    monkeypatch.setattr("neuralnoise.briefing.ingest._build_google_service", lambda api, version, credentials: _Service())
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "gmail"
+name = "Gmail Brief"
+description = "Gmail workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "gmail-inbox"
+type = "gmail"
+label = "Gmail inbox"
+oauth_client_secret_path = "{tmp_path / "client_secret.json"}"
+oauth_token_path = "{tmp_path / "token.json"}"
+query = "category:primary"
+email_summary_mode = "key-points"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert items[0].title == "Launch update"
+    assert "Key points:" in items[0].content
+    assert "gmail important flag" in items[0].score_reasons
+
+
+def test_google_calendar_source_ingest(monkeypatch, tmp_path: Path):
+    class _Exec:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def execute(self):
+            return self._payload
+
+    class _Events:
+        def list(self, **_kwargs):
+            return _Exec(
+                {
+                    "items": [
+                        {
+                            "id": "e1",
+                            "summary": "Design review",
+                            "start": {"dateTime": "2026-05-26T14:00:00+00:00"},
+                            "end": {"dateTime": "2026-05-26T15:00:00+00:00"},
+                            "location": "Zoom",
+                            "attendees": [{"email": "a@x"}, {"email": "b@x"}],
+                            "description": "Review the launch brief.",
+                            "htmlLink": "https://calendar.google.com/event?eid=1",
+                        }
+                    ]
+                }
+            )
+
+    class _Service:
+        def events(self):
+            return _Events()
+
+    monkeypatch.setattr("neuralnoise.briefing.ingest._load_google_credentials", lambda source, scopes: object())
+    monkeypatch.setattr("neuralnoise.briefing.ingest._build_google_service", lambda api, version, credentials: _Service())
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "calendar"
+name = "Calendar Brief"
+description = "Calendar workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "today-calendar"
+type = "google_calendar"
+label = "Google Calendar"
+oauth_client_secret_path = "{tmp_path / "client_secret.json"}"
+oauth_token_path = "{tmp_path / "token.json"}"
+calendar_id = "primary"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert items[0].title == "Design review"
+    assert "Attendees: 2" in items[0].content
+    assert items[0].category == "calendar"
+
+
+def test_google_tasks_source_ingest(monkeypatch, tmp_path: Path):
+    class _Exec:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def execute(self):
+            return self._payload
+
+    class _Tasks:
+        def list(self, **_kwargs):
+            return _Exec(
+                {
+                    "items": [
+                        {
+                            "id": "t1",
+                            "title": "Prepare launch summary",
+                            "notes": "Pull top news and inbox items into tomorrow's briefing.",
+                            "status": "needsAction",
+                            "due": "2026-05-27T17:00:00.000Z",
+                            "updated": "2026-05-26T09:00:00.000Z",
+                            "selfLink": "https://tasks.google.com/task/1",
+                        },
+                        {
+                            "id": "t2",
+                            "title": "Old completed task",
+                            "status": "completed",
+                            "completed": "2026-01-01T12:00:00.000Z",
+                            "updated": "2026-01-01T12:00:00.000Z",
+                        },
+                    ]
+                }
+            )
+
+    class _Service:
+        def tasks(self):
+            return _Tasks()
+
+    monkeypatch.setattr("neuralnoise.briefing.ingest._load_google_credentials", lambda source, scopes: object())
+    monkeypatch.setattr("neuralnoise.briefing.ingest._build_google_service", lambda api, version, credentials: _Service())
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "tasks"
+name = "Tasks Brief"
+description = "Tasks workflow."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "my-tasks"
+type = "google_tasks"
+label = "Google Tasks"
+oauth_client_secret_path = "{tmp_path / "client_secret.json"}"
+oauth_token_path = "{tmp_path / "token.json"}"
+task_list_id = "@default"
+recency_hours = 168
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+
+    assert len(items) == 1
+    assert items[0].title == "Prepare launch summary"
+    assert "Status: needsAction" in items[0].content
+    assert "Due: 2026-05-27T17:00:00+00:00" in items[0].content
+    assert items[0].category == "tasks"
+
+
+def test_resolve_transcription_provider(monkeypatch):
+    monkeypatch.setattr("neuralnoise.briefing.ingest._local_whisper_available", lambda: True)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert _resolve_transcription_provider("auto") == "local"
+    assert _resolve_transcription_provider("local") == "local"
+
+    monkeypatch.setattr("neuralnoise.briefing.ingest._local_whisper_available", lambda: False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    assert _resolve_transcription_provider("auto") == "openai"
+    assert _resolve_transcription_provider("openai") == "openai"
+
+
+def test_template_changes_prompt_shape(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "compare"
+name = "Compare Brief"
+description = "Compare workflow."
+timezone = "America/Denver"
+template = "compare"
+max_items = 5
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(
+        config,
+        [
+            BriefingItem(
+                id="1",
+                source_id="a",
+                source_label="SourceA",
+                title="A",
+                content="Alpha",
+            )
+        ],
+        notes=[],
+    )
+
+    assert "compare-and-contrast audio briefing" in episode.content_markdown
+    assert episode.template == "compare"
+    assert episode.blueprint[0] == "State the comparison target or framing question."
+    assert "## Episode Blueprint" in episode.content_markdown
+    assert "End with a recommendation or decision lens." in episode.content_markdown
+
+
+def test_conversation_template_adds_host_framing(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "conversation"
+name = "Conversation Brief"
+description = "Conversational workflow."
+timezone = "America/Denver"
+template = "conversation"
+max_items = 5
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(
+        config,
+        [
+            BriefingItem(
+                id="1",
+                source_id="a",
+                source_label="SourceA",
+                title="A",
+                content="Alpha",
+            )
+        ],
+        notes=[],
+    )
+
+    assert episode.template == "conversation"
+    assert "two-host conversational audio briefing" in episode.content_markdown
+    assert "HOST_A is analytical" in episode.content_markdown
+    assert episode.blueprint[0] == "Open with HOST_A framing the top development or question."
+
+
+def test_conversation_template_prefers_cross_source_mix(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "conversation"
+name = "Conversation Brief"
+description = "Conversational workflow."
+timezone = "America/Denver"
+template = "conversation"
+max_items = 4
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(
+        config,
+        [
+            BriefingItem(
+                id="news-1",
+                source_id="google-ai-news",
+                source_label="AI News",
+                title="Model launch",
+                content="News item",
+                score=9.0,
+                category="news",
+            ),
+            BriefingItem(
+                id="news-2",
+                source_id="product-watch",
+                source_label="Product Watch",
+                title="Website update",
+                content="Another news item",
+                score=8.5,
+                category="watch",
+            ),
+            BriefingItem(
+                id="email-1",
+                source_id="gmail-inbox",
+                source_label="Gmail inbox",
+                title="Inbox summary",
+                content="Email item",
+                score=7.0,
+                category="email",
+            ),
+            BriefingItem(
+                id="calendar-1",
+                source_id="today-calendar",
+                source_label="Google Calendar",
+                title="Calendar block",
+                content="Calendar item",
+                score=6.5,
+                category="calendar",
+            ),
+            BriefingItem(
+                id="tasks-1",
+                source_id="my-tasks",
+                source_label="Google Tasks",
+                title="Task reminder",
+                content="Task item",
+                score=6.0,
+                category="tasks",
+            ),
+        ],
+        notes=[],
+    )
+
+    assert [item.id for item in episode.items] == ["news-1", "email-1", "calendar-1", "tasks-1"]
+    assert "selected for conversation mix" in episode.items[0].score_reasons
+
+
+def test_study_notes_template_prefers_reference_material(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "study"
+name = "Study Brief"
+description = "Study workflow."
+timezone = "America/Denver"
+template = "study-notes"
+max_items = 3
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(
+        config,
+        [
+            BriefingItem(
+                id="news-1",
+                source_id="google-ai-news",
+                source_label="AI News",
+                title="Top headline",
+                content="Short news item",
+                score=9.0,
+                category="news",
+            ),
+            BriefingItem(
+                id="doc-1",
+                source_id="strategy-document",
+                source_label="Strategy document",
+                title="Model notes",
+                content="Dense document content",
+                score=5.0,
+            ),
+            BriefingItem(
+                id="transcript-1",
+                source_id="meeting-transcript",
+                source_label="Meeting transcript",
+                title="Transcript",
+                content="Transcript content",
+                score=4.5,
+            ),
+            BriefingItem(
+                id="manual-1",
+                source_id="manual-notes",
+                source_label="Manual notes",
+                title="Manual context",
+                content="Manual content",
+                score=4.0,
+            ),
+        ],
+        notes=[],
+    )
+
+    assert [item.id for item in episode.items] == ["doc-1", "transcript-1", "manual-1"]
+    assert "selected for study reference set" in episode.items[0].score_reasons
+
+
+def test_compare_template_prefers_distinct_sources_and_categories(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "compare"
+name = "Compare Brief"
+description = "Compare workflow."
+timezone = "America/Denver"
+template = "compare"
+max_items = 3
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(
+        config,
+        [
+            BriefingItem(
+                id="news-1",
+                source_id="news-a",
+                source_label="News A",
+                title="A",
+                content="Alpha",
+                score=9.0,
+                category="news",
+            ),
+            BriefingItem(
+                id="news-2",
+                source_id="news-a",
+                source_label="News A",
+                title="B",
+                content="Beta",
+                score=8.5,
+                category="news",
+            ),
+            BriefingItem(
+                id="email-1",
+                source_id="gmail-inbox",
+                source_label="Gmail inbox",
+                title="C",
+                content="Gamma",
+                score=8.0,
+                category="email",
+            ),
+            BriefingItem(
+                id="tasks-1",
+                source_id="my-tasks",
+                source_label="Google Tasks",
+                title="D",
+                content="Delta",
+                score=7.0,
+                category="tasks",
+            ),
+        ],
+        notes=[],
+    )
+
+    assert [item.id for item in episode.items] == ["news-1", "email-1", "tasks-1"]
+    assert "selected for compare contrast set" in episode.items[0].score_reasons
+
+
+def test_briefing_notes_roundtrip(tmp_path: Path):
+    store = BriefingStore(tmp_path / "briefing.sqlite3")
+    store.init()
+    store.add_note(
+        "daily",
+        BriefingNote(
+            id="morning-plan",
+            title="Morning plan",
+            content="Prioritize local retrieval and citation support.",
+            tags=["roadmap"],
+        ),
+    )
+
+    rows = store.list_notes("daily")
+
+    assert len(rows) == 1
+    note = note_from_row("daily", rows[0])
+    assert note.id == "morning-plan"
+    assert note.tags == ["roadmap"]
+    assert "citation support" in note.content
+
+
+def test_search_briefing_context_prefers_matching_notes_and_items():
+    note = BriefingNote(
+        id="plan",
+        title="Citation plan",
+        content="Build retrieval and citation support first.",
+        tags=["roadmap"],
+    )
+    item = BriefingItem(
+        id="item-1",
+        source_id="manual",
+        source_label="Manual",
+        title="Prompt notes",
+        url="https://example.com/prompt-notes",
+        content="Grounded answers should quote source labels and URLs.",
+    )
+    hits = search_briefing_context(
+        "What should we build for citation support?",
+        items=[item],
+        notes=[note],
+    )
+
+    assert len(hits) == 2
+    assert hits[0].kind == "note"
+    assert hits[0].citation == "[N1]"
+    assert hits[1].kind == "item"
+    assert hits[1].citation.startswith("[S1]")
+
+
+def test_dedupe_items_keeps_highest_scoring_overlap():
+    items = dedupe_items(
+        [
+            BriefingItem(
+                id="a",
+                source_id="rss-1",
+                source_label="RSS 1",
+                title="Same story",
+                url="https://example.com/story",
+                content="Alpha",
+                score=2.0,
+                score_reasons=["rss"],
+            ),
+            BriefingItem(
+                id="b",
+                source_id="rss-2",
+                source_label="RSS 2",
+                title="Same story",
+                url="https://example.com/story",
+                content="Alpha",
+                score=5.0,
+                score_reasons=["better"],
+            ),
+        ]
+    )
+
+    assert len(items) == 1
+    assert items[0].id == "b"
+    assert "deduped 1 overlapping item(s)" in items[0].score_reasons
+
+
+def test_briefing_ask_no_llm_and_save_note(tmp_path: Path):
+    manual_dir = tmp_path / "briefing_sources"
+    manual_dir.mkdir()
+    manual_file = manual_dir / "manual.md"
+    manual_file.write_text(
+        "Citations should stay attached to source labels and URLs.",
+        encoding="utf-8",
+    )
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["citations", "research"]
+exclude = []
+
+[[sources]]
+id = "manual"
+type = "manual"
+label = "Manual"
+path = "{manual_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+    store = BriefingStore(config.database_path)
+    store.init()
+    store.upsert_sources(config.id, config.sources)
+    store.upsert_items(config.id, items)
+    store.add_note(
+        config.id,
+        BriefingNote(
+            id="plan",
+            title="Plan",
+            content="Prioritize citation support and retrieval.",
+            tags=["roadmap"],
+        ),
+    )
+
+    result = runner.invoke(
+        brief_app,
+        [
+            "ask",
+            "What matters for citation support?",
+            "--config",
+            str(config_path),
+            "--no-llm",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Question: What matters for citation support?" in result.stdout
+    assert "[N1]" in result.stdout
+    assert "[S1]" in result.stdout
+    assert "Citations should stay attached" in result.stdout
+
+
+def test_briefing_ask_save_note_roundtrip(tmp_path: Path, monkeypatch):
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = ["citations", "research"]
+exclude = []
+""",
+        encoding="utf-8",
+    )
+
+    store = BriefingStore(tmp_path / "briefing.sqlite3")
+    store.init()
+    store.add_note(
+        "daily",
+        BriefingNote(
+            id="plan",
+            title="Plan",
+            content="Prioritize citation support and retrieval.",
+            tags=["roadmap"],
+        ),
+    )
+
+    monkeypatch.setattr(
+        "neuralnoise.briefing.cli.synthesize_answer",
+        lambda question, hits, model: "Citations should be preserved [note:plan].",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        [
+            "ask",
+            "How should answers stay grounded?",
+            "--config",
+            str(config_path),
+            "--save-note",
+            "Ask result",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Citations should be preserved [note:plan]." in result.stdout
+    saved = store.get_note("daily", "ask-result")
+    assert saved is not None
+
+
+def test_render_context_report_formats_hits():
+    note = BriefingNote(
+        id="thesis",
+        title="Working thesis",
+        content="Focus on grounded answers with citations.",
+        tags=["strategy"],
+    )
+    hits = search_briefing_context(
+        "How should answers stay grounded?",
+        items=[],
+        notes=[note],
+        limit=3,
+    )
+
+    report = render_context_report("How should answers stay grounded?", hits)
+
+    assert "Question: How should answers stay grounded?" in report
+    assert "[note] Working thesis" in report
+    assert "[N1]" in report
+
+
+def test_validate_rendered_script_citations_roundtrip(tmp_path: Path):
+    note = BriefingNote(
+        id="plan",
+        title="Plan",
+        content="Prioritize grounded answers.",
+        tags=["roadmap"],
+    )
+    item = BriefingItem(
+        id="item-1",
+        source_id="manual",
+        source_label="Manual",
+        title="Source note",
+        url="https://example.com/source",
+        content="Citations should stay visible in the final script.",
+    )
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(config, [item], notes=[note])
+    script_path = tmp_path / "script.json"
+    script_path.write_text(
+        json.dumps(
+            {
+                "sections": {
+                    "intro": {
+                        "segments": [
+                            {"id": "1", "speaker": "host", "content": "Opening [N1] and detail [S1]."}
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = validate_rendered_script_citations(episode, script_path)
+    report_path = write_validation_report(result, tmp_path / "render_validation.json")
+    appendix_path = write_citation_appendix(
+        episode,
+        tmp_path / "citation_appendix.md",
+        validation=result,
+    )
+
+    assert result.ok
+    assert result.present_labels == ["N1", "S1"]
+    assert result.unused_labels == []
+    assert result.note_labels_used == ["N1"]
+    assert result.item_labels_used == ["S1"]
+    assert result.warnings == []
+    assert report_path.exists()
+    appendix_text = appendix_path.read_text(encoding="utf-8")
+    assert "Render validation: Passed" in appendix_text
+    assert "Validated citation labels: [N1], [S1]" in appendix_text
+    assert "Unused citation labels: None" in appendix_text
+    assert "Saved note citations used: [N1]" in appendix_text
+    assert "Source item citations used: [S1]" in appendix_text
+
+
+def test_validate_rendered_script_citations_detects_missing_labels(tmp_path: Path):
+    note = BriefingNote(
+        id="plan",
+        title="Plan",
+        content="Prioritize grounded answers.",
+        tags=["roadmap"],
+    )
+    item = BriefingItem(
+        id="item-1",
+        source_id="manual",
+        source_label="Manual",
+        title="Source note",
+        url="https://example.com/source",
+        content="Citations should stay visible in the final script.",
+    )
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(config, [item], notes=[note])
+    script_path = tmp_path / "script.json"
+    script_path.write_text(
+        json.dumps(
+            {
+                "sections": {
+                    "intro": {
+                        "segments": [
+                            {"id": "1", "speaker": "host", "content": "Opening [N1] only."}
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = validate_rendered_script_citations(episode, script_path)
+    appendix_path = write_citation_appendix(
+        episode,
+        tmp_path / "citation_appendix.md",
+        validation=result,
+    )
+
+    assert not result.ok
+    assert result.missing_labels == ["S1"]
+    assert result.unused_labels == ["S1"]
+    assert result.note_labels_used == ["N1"]
+    assert result.item_labels_used == []
+    assert result.warnings == ["Rendered script cites notes but no source items."]
+    appendix_text = appendix_path.read_text(encoding="utf-8")
+    assert "Render validation: Failed" in appendix_text
+    assert "Missing citation labels: [S1]" in appendix_text
+    assert "Saved note citations used: [N1]" in appendix_text
+    assert "Source item citations used: None" in appendix_text
+    assert "## Coverage Warnings" in appendix_text
+    assert "Rendered script cites notes but no source items." in appendix_text
+
+
+def test_validate_rendered_script_citations_warns_for_source_only_usage(tmp_path: Path):
+    note = BriefingNote(
+        id="plan",
+        title="Plan",
+        content="Prioritize grounded answers.",
+        tags=["roadmap"],
+    )
+    item = BriefingItem(
+        id="item-1",
+        source_id="manual",
+        source_label="Manual",
+        title="Source note",
+        url="https://example.com/source",
+        content="Citations should stay visible in the final script.",
+    )
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    episode = build_episode_plan(config, [item], notes=[note])
+    script_path = tmp_path / "script.json"
+    script_path.write_text(
+        json.dumps(
+            {
+                "sections": {
+                    "intro": {
+                        "segments": [
+                            {"id": "1", "speaker": "host", "content": "Only source detail [S1]."}
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = validate_rendered_script_citations(episode, script_path)
+
+    assert not result.ok
+    assert result.missing_labels == ["N1"]
+    assert result.warnings == ["Rendered script cites source items but no saved notes."]
+
+
+def test_briefing_audit_command_explicit_episode(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    output_dir = tmp_path / "output"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{output_dir}"
+""",
+        encoding="utf-8",
+    )
+    episode_dir = output_dir / "daily-briefing-2026-06-22"
+    episode_dir.mkdir(parents=True)
+    (episode_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "title": "Daily Brief - June 22, 2026",
+                "citations": [
+                    {"label": "N1", "kind": "note"},
+                    {"label": "S1", "kind": "item"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (episode_dir / "render_validation.json").write_text(
+        json.dumps(
+            {
+                "present_labels": ["N1", "S1"],
+                "missing_labels": [],
+                "unused_labels": [],
+                "note_labels_used": ["N1"],
+                "item_labels_used": ["S1"],
+                "warnings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_ingest_report(
+        types.SimpleNamespace(
+            as_json=lambda: {
+                "generated_at": "2026-06-22T08:00:00+00:00",
+                "total_duration_seconds": 1.234,
+                "source_reports": [
+                    {
+                        "source_id": "manual",
+                        "label": "Manual",
+                        "source_type": "manual",
+                        "item_count": 1,
+                        "duration_seconds": 0.321,
+                        "cached": False,
+                        "error": None,
+                        "details": [],
+                    }
+                ],
+            }
+        ),
+        episode_dir / "ingest_report.json",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["audit", "daily-briefing-2026-06-22", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "Episode: daily-briefing-2026-06-22" in result.stdout
+    assert "Render validation: Passed" in result.stdout
+    assert "Ingest: 1 sources in 1.23s (0 cached, 0 failed)" in result.stdout
+    assert "manual (manual): ok, items=1, 0.32s" in result.stdout
+    assert "Used note labels: [N1]" in result.stdout
+    assert "Used source item labels: [S1]" in result.stdout
+
+
+def test_briefing_audit_command_latest_episode(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    output_dir = tmp_path / "output"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{output_dir}"
+""",
+        encoding="utf-8",
+    )
+    older = output_dir / "daily-briefing-2026-06-21"
+    newer = output_dir / "daily-briefing-2026-06-22"
+    older.mkdir(parents=True)
+    newer.mkdir(parents=True)
+    for path, title in [(older, "Older"), (newer, "Newer")]:
+        (path / "manifest.json").write_text(
+            json.dumps({"title": title, "citations": []}),
+            encoding="utf-8",
+        )
+    (newer / "render_validation.json").write_text(
+        json.dumps(
+            {
+                "present_labels": [],
+                "missing_labels": [],
+                "unused_labels": [],
+                "note_labels_used": [],
+                "item_labels_used": [],
+                "warnings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["audit", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "Episode: daily-briefing-2026-06-22" in result.stdout
+    assert "Title: Newer" in result.stdout
+
+
+def test_briefing_audit_command_missing_manifest(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    output_dir = tmp_path / "output"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{output_dir}"
+""",
+        encoding="utf-8",
+    )
+    episode_dir = output_dir / "daily-briefing-2026-06-22"
+    episode_dir.mkdir(parents=True)
+
+    result = runner.invoke(
+        brief_app,
+        ["audit", "daily-briefing-2026-06-22", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "Audit failed: missing manifest.json" in result.stdout
+
+
+def test_briefing_audit_command_all(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    output_dir = tmp_path / "output"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{output_dir}"
+""",
+        encoding="utf-8",
+    )
+
+    passed_dir = output_dir / "daily-briefing-2026-06-22"
+    failed_dir = output_dir / "daily-briefing-2026-06-21"
+    missing_dir = output_dir / "daily-briefing-2026-06-20"
+    passed_dir.mkdir(parents=True)
+    failed_dir.mkdir(parents=True)
+    missing_dir.mkdir(parents=True)
+
+    for path, title in [
+        (passed_dir, "Passed"),
+        (failed_dir, "Failed"),
+    ]:
+        (path / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "title": title,
+                    "citations": [
+                        {"label": "N1", "kind": "note"},
+                        {"label": "S1", "kind": "item"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    (passed_dir / "render_validation.json").write_text(
+        json.dumps(
+            {
+                "missing_labels": [],
+                "unused_labels": [],
+                "warnings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (failed_dir / "render_validation.json").write_text(
+        json.dumps(
+            {
+                "missing_labels": ["S1"],
+                "unused_labels": ["S1"],
+                "warnings": ["Rendered script cites notes but no source items."],
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_ingest_report(
+        types.SimpleNamespace(
+            as_json=lambda: {
+                "generated_at": "2026-06-22T08:00:00+00:00",
+                "total_duration_seconds": 1.2,
+                "source_reports": [
+                    {
+                        "source_id": "manual",
+                        "label": "Manual",
+                        "source_type": "manual",
+                        "item_count": 1,
+                        "duration_seconds": 0.4,
+                        "cached": False,
+                        "error": None,
+                        "details": [],
+                    }
+                ],
+            }
+        ),
+        passed_dir / "ingest_report.json",
+    )
+    write_ingest_report(
+        types.SimpleNamespace(
+            as_json=lambda: {
+                "generated_at": "2026-06-21T08:00:00+00:00",
+                "total_duration_seconds": 2.5,
+                "source_reports": [
+                    {
+                        "source_id": "gmail-inbox",
+                        "label": "Gmail inbox",
+                        "source_type": "gmail",
+                        "item_count": 0,
+                        "duration_seconds": 2.5,
+                        "cached": False,
+                        "error": "token missing",
+                        "details": [],
+                    }
+                ],
+            }
+        ),
+        failed_dir / "ingest_report.json",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["audit", "--all", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "Episode" in result.stdout
+    assert "Fetch" in result.stdout
+    assert "daily-briefing-2026-06-22" in result.stdout
+    assert "passed" in result.stdout
+    assert "ok" in result.stdout
+    assert "daily-briefing-2026-06-21" in result.stdout
+    assert "failed" in result.stdout
+    assert "daily-briefing-2026-06-20" in result.stdout
+    assert "missing-manifest" in result.stdout
+
+
+def test_briefing_audit_command_all_limit(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    output_dir = tmp_path / "output"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{output_dir}"
+""",
+        encoding="utf-8",
+    )
+
+    for day in ["20", "21", "22"]:
+        path = output_dir / f"daily-briefing-2026-06-{day}"
+        path.mkdir(parents=True)
+        (path / "manifest.json").write_text(
+            json.dumps({"title": day, "citations": []}),
+            encoding="utf-8",
+        )
+
+    result = runner.invoke(
+        brief_app,
+        ["audit", "--all", "--limit", "2", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "daily-briefing-2026-06-22" in result.stdout
+    assert "daily-briefing-2026-06-21" in result.stdout
+    assert "daily-briefing-2026-06-20" not in result.stdout
+
+
+def test_summarize_source_status_classifies_states():
+    now = datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc)
+
+    active = summarize_source_status(
+        source_id="manual",
+        label="Manual",
+        source_type="manual",
+        enabled=True,
+        item_count=2,
+        last_fetched_at=now - timedelta(hours=4),
+        stale_after_hours=72,
+        now=now,
+    )
+    stale = summarize_source_status(
+        source_id="rss",
+        label="RSS",
+        source_type="rss",
+        enabled=True,
+        item_count=2,
+        last_fetched_at=now - timedelta(hours=100),
+        stale_after_hours=72,
+        now=now,
+    )
+    silent = summarize_source_status(
+        source_id="imap",
+        label="IMAP",
+        source_type="imap",
+        enabled=True,
+        item_count=0,
+        last_fetched_at=None,
+        stale_after_hours=72,
+        now=now,
+    )
+    disabled = summarize_source_status(
+        source_id="disabled",
+        label="Disabled",
+        source_type="rss",
+        enabled=False,
+        item_count=0,
+        last_fetched_at=None,
+        stale_after_hours=72,
+        now=now,
+    )
+
+    assert active.status == "active"
+    assert stale.status == "stale"
+    assert silent.status == "silent"
+    assert disabled.status == "disabled"
+
+
+def test_briefing_source_status_command(tmp_path: Path):
+    manual_dir = tmp_path / "briefing_sources"
+    manual_dir.mkdir()
+    manual_file = manual_dir / "manual.md"
+    manual_file.write_text("Manual source content.", encoding="utf-8")
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = []
+exclude = []
+
+[[sources]]
+id = "manual"
+type = "manual"
+label = "Manual"
+path = "{manual_file}"
+weight = 1.0
+enabled = true
+
+[[sources]]
+id = "disabled-rss"
+type = "rss"
+label = "Disabled RSS"
+url = "https://example.com/feed.xml"
+weight = 1.0
+enabled = false
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    items = ingest_sources(config)
+    store = BriefingStore(config.database_path)
+    store.init()
+    store.upsert_sources(config.id, config.sources)
+    store.upsert_items(config.id, items)
+
+    result = runner.invoke(
+        brief_app,
+        ["source", "status", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "Source" in result.stdout
+    assert "manual (Manual)" in result.stdout
+    assert "active" in result.stdout
+    assert "disabled-rss (Disabled RSS)" in result.stdout
+    assert "disabled" in result.stdout
+
+
+def test_briefing_doctor_command(tmp_path: Path):
+    manual_dir = tmp_path / "briefing_sources"
+    manual_dir.mkdir()
+    manual_file = manual_dir / "manual.md"
+    manual_file.write_text("Manual source content.", encoding="utf-8")
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 5
+stale_after_hours = 72
+default_render_profile = "hq"
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = []
+exclude = []
+
+[[sources]]
+id = "manual"
+type = "manual"
+label = "Manual"
+path = "{manual_file}"
+weight = 1.0
+enabled = true
+
+[[sources]]
+id = "mail"
+type = "imap"
+label = "Mail"
+host = "imap.example.com"
+username_env = "NN_IMAP_USER"
+password_env = "NN_IMAP_PASS"
+enabled = false
+""",
+        encoding="utf-8",
+    )
+    studio_config = tmp_path / "studio.json"
+    studio_config.write_text(
+        StudioConfig(
+            show=Show(name="Show", about="About", language="en"),
+            speakers={
+                "speaker1": Speaker(
+                    name="Host A",
+                    about="Analytical",
+                    settings=SpeakerSettings(
+                        voice_id="alloy",
+                        provider="openai",
+                        voice_model="tts-1",
+                    ),
+                ),
+                "speaker2": Speaker(
+                    name="Host B",
+                    about="Conversational",
+                    settings=SpeakerSettings(
+                        voice_id="alloy",
+                        provider="openai",
+                        voice_model="tts-1",
+                    ),
+                ),
+            },
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["doctor", "--config", str(config_path), "--studio-config", str(studio_config)],
+    )
+
+    assert result.exit_code == 0
+    assert "Workspace: daily" in result.stdout
+    assert "Template: digest" in result.stdout
+    assert "Render backend: neuralnoise" in result.stdout
+    assert "Default render profile: hq" in result.stdout
+    assert "Media transcription provider: auto" in result.stdout
+    assert "Render preflight: missing render credentials: OPENAI_API_KEY" in result.stdout
+    assert "- Ingest check: 1 ok in " in result.stdout
+
+
+def test_briefing_doctor_reports_missing_whisper_for_local_media(monkeypatch, tmp_path: Path):
+    media_file = tmp_path / "voice.m4a"
+    media_file.write_bytes(b"fake audio")
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 5
+stale_after_hours = 72
+default_render_profile = "hq"
+media_transcription_provider = "local"
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = []
+exclude = []
+
+[[sources]]
+id = "voice"
+type = "media"
+label = "Voice"
+path = "{media_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("neuralnoise.briefing.cli._local_whisper_available", lambda: False)
+
+    result = runner.invoke(
+        brief_app,
+        ["doctor", "--config", str(config_path), "--skip-ingest"],
+    )
+
+    assert result.exit_code == 0
+    assert "Media transcription provider: local" in result.stdout
+    assert "- Credentials: missing whisper" in result.stdout
+
+
+def test_briefing_doctor_reports_missing_google_oauth_files(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "gmail-inbox"
+type = "gmail"
+label = "Gmail inbox"
+oauth_client_secret_path = "{tmp_path / "client_secret.json"}"
+oauth_token_path = "{tmp_path / "token.json"}"
+enabled = true
+
+[[sources]]
+id = "my-tasks"
+type = "google_tasks"
+label = "Google Tasks"
+oauth_client_secret_path = "{tmp_path / "tasks_client_secret.json"}"
+oauth_token_path = "{tmp_path / "tasks_token.json"}"
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["doctor", "--config", str(config_path), "--skip-ingest"],
+    )
+
+    assert result.exit_code == 0
+    assert str(tmp_path / "client_secret.json") in result.stdout
+    assert str(tmp_path / "token.json") in result.stdout
+    assert str(tmp_path / "tasks_client_secret.json") in result.stdout
+    assert str(tmp_path / "tasks_token.json") in result.stdout
+
+
+def test_apply_render_profile_switches_openai_voice_model():
+    config = StudioConfig(
+        show=Show(name="Test", about="About", language="English"),
+        speakers={
+            "speaker1": Speaker(
+                name="A",
+                about="Host",
+                settings=SpeakerSettings(
+                    provider="openai",
+                    voice_model="tts-1",
+                    voice_id="alloy",
+                ),
+            )
+        },
+    )
+
+    hq = _apply_render_profile(config, "hq")
+    fast = _apply_render_profile(config, "fast")
+
+    assert hq.speakers["speaker1"].settings.voice_model == "tts-1-hd"
+    assert fast.speakers["speaker1"].settings.voice_model == "tts-1"
+
+
+def test_render_backend_validate_flags_provider_credentials(tmp_path: Path):
+    config = load_config(_write_basic_config(tmp_path))
+    backend = NeuralNoiseRenderBackend(config)
+    studio = StudioConfig(
+        show=Show(name="Show", about="About", language="en"),
+        speakers={
+            "speaker1": Speaker(
+                name="Host A",
+                about="Analytical",
+                settings=SpeakerSettings(
+                    voice_id="voice-a",
+                    provider="elevenlabs",
+                    voice_model="eleven_multilingual_v2",
+                ),
+            ),
+            "speaker2": Speaker(
+                name="Host B",
+                about="Conversational",
+                settings=SpeakerSettings(
+                    voice_id="voice-b",
+                    provider="hume",
+                    voice_model="eleven_multilingual_v2",
+                ),
+            ),
+        },
+    )
+
+    assert backend.validate(studio) == ["ELEVENLABS_API_KEY", "HUME_API_KEY"]
+
+
+def test_validate_studio_config_path_reports_missing_file(tmp_path: Path):
+    missing = tmp_path / "missing.json"
+    assert validate_studio_config_path(missing) == [f"missing studio config: {missing}"]
+
+
+def test_write_episode_html(tmp_path: Path):
+    episode = build_episode_plan(
+        load_config(
+            _write_basic_config(tmp_path, template="digest")
+        ),
+        [
+            BriefingItem(
+                id="item-1",
+                source_id="manual",
+                source_label="Manual",
+                title="Source note",
+                content="Source body",
+            )
+        ],
+        notes=[
+            BriefingNote(
+                id="note-1",
+                title="Plan",
+                content="Note body",
+                tags=["roadmap"],
+            )
+        ],
+    )
+    html_path = write_episode_html(episode, tmp_path / "summary.html")
+
+    assert html_path.exists()
+    html_content = html_path.read_text(encoding="utf-8")
+    assert "<!doctype html>" in html_content.lower()
+    assert "Validation: Not run" in html_content
+    assert "Template: digest" in html_content
+    assert "Source note" in html_content
+
+
+def test_briefing_schedule_command(tmp_path: Path):
+    config_path = _write_basic_config(tmp_path, template="digest")
+    studio_config = tmp_path / "studio.json"
+    studio_config.write_text(
+        StudioConfig(
+            show=Show(name="Show", about="About", language="en"),
+            speakers={
+                "speaker1": Speaker(
+                    name="Host A",
+                    about="Analytical",
+                    settings=SpeakerSettings(
+                        voice_id="alloy",
+                        provider="openai",
+                        voice_model="tts-1",
+                    ),
+                ),
+                "speaker2": Speaker(
+                    name="Host B",
+                    about="Conversational",
+                    settings=SpeakerSettings(
+                        voice_id="alloy",
+                        provider="openai",
+                        voice_model="tts-1",
+                    ),
+                ),
+            },
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        [
+            "schedule",
+            "--config",
+            str(config_path),
+            "--hour",
+            "8",
+            "--minute",
+            "15",
+            "--render-profile",
+            "hq",
+            "--studio-config",
+            str(studio_config),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "nn brief doctor" in result.stdout
+    assert f"--studio-config {studio_config}" in result.stdout
+    assert "nn brief run --render --render-profile hq" in result.stdout
+    assert "<key>Hour</key>" in result.stdout
+    assert "<integer>8</integer>" in result.stdout
+
+
+def test_google_oauth_setup_command(monkeypatch, tmp_path: Path):
+    client_secret = tmp_path / "client_secret.json"
+    client_secret.write_text("{}", encoding="utf-8")
+    token_path = tmp_path / "google_token.json"
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "oauth"
+name = "OAuth Brief"
+description = "OAuth workflow."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "gmail-inbox"
+type = "gmail"
+label = "Gmail inbox"
+oauth_client_secret_path = "{client_secret}"
+oauth_token_path = "{token_path}"
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    class _Creds:
+        def to_json(self):
+            return '{"token":"abc"}'
+
+    class _Flow:
+        def run_local_server(self, port=0):
+            return _Creds()
+
+    class _InstalledAppFlow:
+        @staticmethod
+        def from_client_secrets_file(path, scopes):
+            return _Flow()
+
+    fake_flow_module = types.ModuleType("google_auth_oauthlib.flow")
+    fake_flow_module.InstalledAppFlow = _InstalledAppFlow
+    fake_pkg = types.ModuleType("google_auth_oauthlib")
+    monkeypatch.setitem(sys.modules, "google_auth_oauthlib", fake_pkg)
+    monkeypatch.setitem(sys.modules, "google_auth_oauthlib.flow", fake_flow_module)
+
+    result = runner.invoke(
+        brief_app,
+        ["google-oauth-setup", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert token_path.exists()
+    assert '"token":"abc"' in token_path.read_text(encoding="utf-8")
+
+
+def test_google_oauth_setup_command_supports_google_tasks(monkeypatch, tmp_path: Path):
+    client_secret = tmp_path / "client_secret.json"
+    client_secret.write_text("{}", encoding="utf-8")
+    token_path = tmp_path / "google_tasks_token.json"
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "oauth"
+name = "OAuth Brief"
+description = "OAuth workflow."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 0
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "my-tasks"
+type = "google_tasks"
+label = "Google Tasks"
+oauth_client_secret_path = "{client_secret}"
+oauth_token_path = "{token_path}"
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    captured_scopes: list[str] = []
+
+    class _Creds:
+        def to_json(self):
+            return '{"token":"tasks"}'
+
+    class _Flow:
+        def run_local_server(self, port=0):
+            return _Creds()
+
+    class _InstalledAppFlow:
+        @staticmethod
+        def from_client_secrets_file(path, scopes):
+            captured_scopes.extend(scopes)
+            return _Flow()
+
+    fake_flow_module = types.ModuleType("google_auth_oauthlib.flow")
+    fake_flow_module.InstalledAppFlow = _InstalledAppFlow
+    fake_pkg = types.ModuleType("google_auth_oauthlib")
+    monkeypatch.setitem(sys.modules, "google_auth_oauthlib", fake_pkg)
+    monkeypatch.setitem(sys.modules, "google_auth_oauthlib.flow", fake_flow_module)
+
+    result = runner.invoke(
+        brief_app,
+        ["google-oauth-setup", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert token_path.exists()
+    assert '"token":"tasks"' in token_path.read_text(encoding="utf-8")
+    assert "https://www.googleapis.com/auth/tasks.readonly" in captured_scopes
+
+
+def test_briefing_history_command(tmp_path: Path):
+    config_path = tmp_path / "briefing.toml"
+    output_dir = tmp_path / "output"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{output_dir}"
+""",
+        encoding="utf-8",
+    )
+
+    store = BriefingStore(tmp_path / "briefing.sqlite3")
+    store.init()
+    note = BriefingNote(
+        id="plan",
+        title="Plan",
+        content="Prioritize grounded answers.",
+        tags=["roadmap"],
+    )
+    item = BriefingItem(
+        id="item-1",
+        source_id="manual",
+        source_label="Manual",
+        title="Source note",
+        url="https://example.com/source",
+        content="Citations should stay visible in the final script.",
+    )
+    config = load_config(config_path)
+
+    older = build_episode_plan(
+        config,
+        [item],
+        notes=[note],
+        now=datetime(2026, 6, 21, 8, 0, tzinfo=timezone.utc),
+    )
+    newer = build_episode_plan(
+        config,
+        [item],
+        notes=[note],
+        now=datetime(2026, 6, 22, 8, 0, tzinfo=timezone.utc),
+    )
+    store.save_episode(config.id, older)
+    store.save_episode(config.id, newer)
+
+    for episode, missing in [(older, ["S1"]), (newer, [])]:
+        episode_dir = output_dir / episode.name
+        episode_dir.mkdir(parents=True)
+        (episode_dir / "manifest.json").write_text(
+            json.dumps(episode.model_dump(mode="json")),
+            encoding="utf-8",
+        )
+        (episode_dir / "render_validation.json").write_text(
+            json.dumps(
+                {
+                    "missing_labels": missing,
+                    "unused_labels": missing,
+                    "warnings": ["Rendered script cites notes but no source items."] if missing else [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    write_ingest_report(
+        types.SimpleNamespace(
+            as_json=lambda: {
+                "generated_at": "2026-06-21T08:00:00+00:00",
+                "total_duration_seconds": 2.0,
+                "source_reports": [
+                    {
+                        "source_id": "manual",
+                        "label": "Manual",
+                        "source_type": "manual",
+                        "item_count": 1,
+                        "duration_seconds": 2.0,
+                        "cached": False,
+                        "error": "fetch failed",
+                        "details": [],
+                    }
+                ],
+            }
+        ),
+        (output_dir / older.name / "ingest_report.json"),
+    )
+    write_ingest_report(
+        types.SimpleNamespace(
+            as_json=lambda: {
+                "generated_at": "2026-06-22T08:00:00+00:00",
+                "total_duration_seconds": 1.1,
+                "source_reports": [
+                    {
+                        "source_id": "manual",
+                        "label": "Manual",
+                        "source_type": "manual",
+                        "item_count": 1,
+                        "duration_seconds": 1.1,
+                        "cached": False,
+                        "error": None,
+                        "details": [],
+                    }
+                ],
+            }
+        ),
+        (output_dir / newer.name / "ingest_report.json"),
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["history", "--config", str(config_path)],
+    )
+
+    assert result.exit_code == 0
+    assert "Episode" in result.stdout
+    assert "Fetch" in result.stdout
+    assert newer.name in result.stdout
+    assert older.name in result.stdout
+    assert "passed" in result.stdout
+    assert "failed" in result.stdout
+    assert "Rendered script cites notes but no source items." in result.stdout
+
+
+def test_briefing_ingest_writes_latest_report(tmp_path: Path):
+    manual_dir = tmp_path / "briefing_sources"
+    manual_dir.mkdir()
+    manual_file = manual_dir / "manual.md"
+    manual_file.write_text("Manual source content.", encoding="utf-8")
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+max_items = 5
+max_notes = 5
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[[sources]]
+id = "manual"
+type = "manual"
+label = "Manual"
+path = "{manual_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["ingest", "--config", str(config_path)],
+    )
+
+    report_path = tmp_path / "ingest-latest.json"
+    assert result.exit_code == 0
+    assert report_path.exists()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["source_reports"][0]["source_id"] == "manual"
+    assert "Ingest duration:" in result.stdout

@@ -3,12 +3,12 @@ AgentsManager module: Centralizes instantiation and handoff registration for swa
 It also defines a final workflow to run the swarm chat and extract the final results.
 """
 
-import uuid
 from pathlib import Path
 from typing import Sequence, Tuple
 
 from autogen import (
     AfterWorkOption,
+    AssistantAgent,
     ChatResult,
     ConversableAgent,
     OnCondition,
@@ -16,7 +16,6 @@ from autogen import (
     initiate_swarm_chat,
     register_hand_off,
 )
-from autogen.agents.experimental.document_agent import DocAgent as DocumentAgent
 
 from neuralnoise.models import ContentAnalysis, PodcastScript, SharedContext
 from neuralnoise.prompt_manager import PromptManager, PromptType
@@ -57,13 +56,15 @@ class AgentsManager:
             llm_config=llm_config,
         )
 
-        random_id = str(uuid.uuid4())
-
-        self.agents["ContentSummarizerAgent"] = DocumentAgent(
+        self.agents["ContentSummarizerAgent"] = AssistantAgent(
             name="ContentSummarizerAgent",
             llm_config=llm_config,
-            collection_name=f"document_content_{random_id}",
-            parsed_docs_path=self.work_dir / "parsed_docs" if self.work_dir else None,
+            system_message=(
+                "You summarize source content for a podcast production team. "
+                "Extract titles, key facts, entities, dates, claims, source differences, "
+                "and open questions. Preserve important details and then hand off to "
+                "ContentAnalyzerAgent when the summary is ready."
+            ),
         )
 
         content_analyzer_llm_config = llm_config.copy()

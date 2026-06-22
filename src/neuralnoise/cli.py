@@ -8,11 +8,13 @@ from pydub import AudioSegment
 from pydub.exceptions import CouldntDecodeError
 from tabulate import tabulate
 
+from neuralnoise.briefing.cli import app as brief_app
 from neuralnoise.extract import extract_content
 from neuralnoise.studio import generate_podcast_episode
 from neuralnoise.utils import package_root
 
 app = typer.Typer()
+app.add_typer(brief_app, name="brief")
 
 load_dotenv()
 logging.basicConfig(

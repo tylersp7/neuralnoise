@@ -1,0 +1,892 @@
+from __future__ import annotations
+
+from datetime import datetime
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+from typing import Literal
+
+import typer
+
+from neuralnoise.briefing.audit import (
+    collect_history_row,
+    latest_episode_dir,
+    recent_episode_dirs,
+    render_audit_index,
+    render_history_index,
+    render_audit_summary,
+)
+from neuralnoise.briefing.config import (
+    DEFAULT_CONFIG_PATH,
+    load_config,
+    write_starter_config,
+)
+from neuralnoise.briefing.feed import publish_feed
+from neuralnoise.briefing.ingest import (
+    _find_media_sidecar,
+    _resolve_google_oauth_paths,
+    _local_whisper_available,
+    ingest_source,
+    ingest_sources_with_report,
+    score_items,
+    write_ingest_report,
+)
+from neuralnoise.briefing.models import BriefingNote
+from neuralnoise.briefing.planner import build_episode_plan, write_episode_artifacts
+from neuralnoise.briefing.query import (
+    render_context_report,
+    search_briefing_context,
+    synthesize_answer,
+)
+from neuralnoise.briefing.render_backend import (
+    build_render_backend,
+    validate_studio_config_path,
+)
+from neuralnoise.briefing.reporting import (
+    write_citation_appendix,
+    write_episode_html,
+    write_episode_packet,
+)
+from neuralnoise.briefing.rendering import copy_rendered_artifacts, write_transcript_markdown
+from neuralnoise.briefing.source_status import summarize_source_status
+from neuralnoise.briefing.storage import (
+    BriefingStore,
+    display_note_id,
+    item_from_row,
+    note_from_row,
+)
+from neuralnoise.briefing.validation import (
+    validate_rendered_script_citations,
+    write_validation_report,
+)
+from neuralnoise.models import StudioConfig
+
+app = typer.Typer(help="Build local personal audio briefings.")
+note_app = typer.Typer(help="Manage saved briefing notes.")
+source_app = typer.Typer(help="Inspect briefing source health.")
+app.add_typer(note_app, name="note")
+app.add_typer(source_app, name="source")
+
+GOOGLE_OAUTH_SCOPES = sorted(
+    {
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/calendar.readonly",
+        "https://www.googleapis.com/auth/tasks.readonly",
+    }
+)
+
+
+@app.command()
+def init(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path for the briefing TOML config.",
+    ),
+    force: bool = typer.Option(False, help="Overwrite an existing briefing config."),
+):
+    """Create starter briefing config and local state directory."""
+    created = write_starter_config(config_path, force=force)
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    store.upsert_sources(config.id, config.sources)
+
+    if created:
+        typer.secho(f"Created briefing config at {config_path}", fg=typer.colors.GREEN)
+    else:
+        typer.secho(f"Briefing config already exists at {config_path}", fg=typer.colors.YELLOW)
+    typer.echo(f"Initialized briefing database at {config.database_path}")
+
+
+@app.command()
+def ingest(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    dry_run: bool = typer.Option(False, help="Fetch and rank items without storing."),
+):
+    """Fetch and rank briefing source items."""
+    config = load_config(config_path)
+    items, report = ingest_sources_with_report(config, continue_on_error=dry_run)
+
+    if not dry_run:
+        store = BriefingStore(config.database_path)
+        store.init()
+        store.upsert_sources(config.id, config.sources)
+        store.upsert_items(config.id, items)
+        write_ingest_report(report, _latest_ingest_report_path(config))
+
+    typer.echo(f"Fetched {len(items)} item(s)")
+    typer.echo(f"Ingest duration: {report.total_duration_seconds:.2f}s")
+    failures = [source for source in report.source_reports if source.error]
+    if failures:
+        typer.secho(
+            "Source failures: "
+            + "; ".join(f"{source.source_id}: {source.error}" for source in failures),
+            fg=typer.colors.YELLOW,
+        )
+    for item in items[: config.max_items]:
+        typer.echo(f"{item.score:5.2f}  {item.source_label}: {item.title}")
+
+
+@app.command()
+def email_test(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    source_id: str | None = typer.Option(
+        None,
+        "--source-id",
+        help="Specific IMAP source id to test.",
+    ),
+    limit: int = typer.Option(10, help="Maximum fetched email items to display."),
+    store_items: bool = typer.Option(False, help="Persist fetched email items."),
+):
+    """Test a configured IMAP source using read-only mailbox access."""
+    config = load_config(config_path)
+    imap_sources = [source for source in config.sources if source.type == "imap"]
+    if source_id:
+        imap_sources = [source for source in imap_sources if source.id == source_id]
+    if not imap_sources:
+        typer.secho("No matching IMAP sources configured.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+    store = BriefingStore(config.database_path)
+    if store_items:
+        store.init()
+        store.upsert_sources(config.id, config.sources)
+
+    for source in imap_sources:
+        typer.echo(f"Testing IMAP source {source.id} ({source.label})")
+        try:
+            items = score_items(ingest_source(source), config)
+        except Exception as exc:
+            typer.secho(f"IMAP test failed for {source.id}: {exc}", fg=typer.colors.RED)
+            raise typer.Exit(1) from exc
+
+        if store_items:
+            store.upsert_items(config.id, items)
+
+        typer.echo(f"Fetched {len(items)} item(s)")
+        for item in items[:limit]:
+            typer.echo(f"{item.score:5.2f}  {item.title}")
+
+
+@app.command("google-oauth-setup")
+def google_oauth_setup(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    source_id: str | None = typer.Option(
+        None,
+        "--source-id",
+        help="Specific Gmail or Google Calendar source id to bootstrap.",
+    ),
+):
+    """Run the read-only Google OAuth flow for Gmail/Calendar sources."""
+    config = load_config(config_path)
+    google_sources = [
+        source
+        for source in config.sources
+        if source.type in {"gmail", "google_calendar", "google_tasks"}
+    ]
+    if source_id:
+        google_sources = [source for source in google_sources if source.id == source_id]
+    if not google_sources:
+        typer.secho("No matching Google OAuth sources configured.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+    source = google_sources[0]
+    token_path, client_secret_path = _resolve_google_oauth_paths(source)
+    if not client_secret_path.exists():
+        typer.secho(
+            f"Google OAuth client secret not found at {client_secret_path}.",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(1)
+    try:
+        from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-not-found]
+    except ImportError as exc:
+        typer.secho(
+            "google-auth-oauthlib is not installed in this environment.",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(1) from exc
+
+    flow = InstalledAppFlow.from_client_secrets_file(
+        str(client_secret_path),
+        GOOGLE_OAUTH_SCOPES,
+    )
+    credentials = flow.run_local_server(port=0)
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text(credentials.to_json(), encoding="utf-8")
+    typer.secho(f"Stored Google OAuth token at {token_path}", fg=typer.colors.GREEN)
+
+
+@app.command()
+def run(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    dry_run: bool = typer.Option(False, help="Build the episode plan without writing."),
+    render: bool = typer.Option(False, help="Render the episode with NeuralNoise."),
+    only_script: bool = typer.Option(
+        False,
+        "--only-script",
+        help="When rendering, generate the script without audio.",
+    ),
+    audio_format: Literal["mp3", "wav", "ogg"] = typer.Option(
+        "mp3",
+        help="Audio format to export when rendering.",
+    ),
+    update_feed: bool = typer.Option(
+        True,
+        "--feed/--no-feed",
+        help="Publish the local RSS feed after writing the briefing.",
+    ),
+    studio_config: Path = typer.Option(
+        Path("config/config_openai.json"),
+        help="NeuralNoise studio config used for rendering.",
+    ),
+    render_profile: Literal["balanced", "fast", "hq"] | None = typer.Option(
+        None,
+        help="Render profile for TTS quality/speed.",
+    ),
+    citation_strict: bool = typer.Option(
+        False,
+        "--citation-strict",
+        help="Fail the run when the rendered script drops required citation labels.",
+    ),
+):
+    """Build a daily briefing bundle and optionally render it."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    items, ingest_report = ingest_sources_with_report(config)
+    notes = [note_from_row(config.id, row) for row in store.list_notes(config.id, limit=config.max_notes)]
+    episode = build_episode_plan(config, items, notes=notes)
+
+    if dry_run:
+        typer.echo(episode.content_markdown)
+        return
+
+    store.upsert_sources(config.id, config.sources)
+    store.upsert_items(config.id, items)
+    store.save_episode(config.id, episode)
+
+    episode_dir = write_episode_artifacts(config, episode)
+    write_ingest_report(ingest_report, episode_dir / "ingest_report.json")
+    write_ingest_report(ingest_report, _latest_ingest_report_path(config))
+    write_citation_appendix(episode, episode_dir / "citation_appendix.md")
+    write_episode_packet(episode, episode_dir / "episode_packet.md")
+    write_episode_html(episode, episode_dir / "summary.html")
+    typer.secho(f"Wrote briefing bundle to {episode_dir}", fg=typer.colors.GREEN)
+
+    if render:
+        studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
+        backend = build_render_backend(config)
+        missing_render_envs = backend.validate(studio)
+        if missing_render_envs:
+            typer.secho(
+                "Render prerequisites missing: " + ", ".join(missing_render_envs),
+                fg=typer.colors.RED,
+            )
+            raise typer.Exit(1)
+        backend.render(
+            episode.name,
+            episode.content_markdown,
+            studio_config=studio,
+            audio_format=audio_format,
+            only_script=only_script,
+            render_profile=render_profile or config.default_render_profile,
+        )
+        copied = copy_rendered_artifacts(
+            episode.name,
+            episode_dir,
+            audio_format=audio_format,
+        )
+        if copied:
+            typer.echo("Copied render artifacts:")
+            for path in copied:
+                typer.echo(f"- {path}")
+        script_path = episode_dir / "script.json"
+        transcript_path = write_transcript_markdown(script_path, episode_dir / "transcript.md")
+        if transcript_path is not None:
+            typer.echo(f"Wrote transcript to {transcript_path}")
+        validation = validate_rendered_script_citations(episode, script_path)
+        write_validation_report(validation, episode_dir / "render_validation.json")
+        write_citation_appendix(
+            episode,
+            episode_dir / "citation_appendix.md",
+            validation=validation,
+        )
+        write_episode_html(
+            episode,
+            episode_dir / "summary.html",
+            validation=validation,
+        )
+        if validation.ok:
+            typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
+        else:
+            typer.secho(
+                "Rendered script is missing citation labels: "
+                + ", ".join(f"[{label}]" for label in validation.missing_labels),
+                fg=typer.colors.YELLOW if not citation_strict else typer.colors.RED,
+            )
+            if citation_strict:
+                raise typer.Exit(1)
+        typer.secho("Rendered briefing with NeuralNoise", fg=typer.colors.GREEN)
+
+    if update_feed:
+        feed_path = publish_feed(config, store)
+        typer.secho(f"Wrote feed to {feed_path}", fg=typer.colors.GREEN)
+
+
+@app.command()
+def feed(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    limit: int = typer.Option(50, help="Maximum saved episodes to include."),
+):
+    """Publish a local RSS XML feed from saved briefing episodes."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    feed_path = publish_feed(config, store, limit=limit)
+    typer.secho(f"Wrote feed to {feed_path}", fg=typer.colors.GREEN)
+
+
+@app.command()
+def audit(
+    episode: str | None = typer.Argument(
+        None,
+        help="Episode directory name under output/briefings. Defaults to the latest episode.",
+    ),
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    all: bool = typer.Option(
+        False,
+        "--all",
+        help="Show a compact audit view across recent episodes.",
+    ),
+    limit: int = typer.Option(
+        10,
+        "--limit",
+        help="Maximum recent episodes to include with --all.",
+    ),
+):
+    """Print a compact audit summary for a briefing episode."""
+    config = load_config(config_path)
+    if all:
+        typer.echo(render_audit_index(recent_episode_dirs(config.output_dir, limit=limit)))
+        return
+
+    if episode:
+        episode_dir = config.output_dir / episode
+    else:
+        episode_dir = latest_episode_dir(config.output_dir)
+        if episode_dir is None:
+            typer.secho("No briefing episodes found.", fg=typer.colors.RED)
+            raise typer.Exit(1)
+
+    if not episode_dir.exists():
+        typer.secho(f"Episode not found: {episode_dir}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+    typer.echo(render_audit_summary(episode_dir))
+
+
+@app.command()
+def history(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    limit: int = typer.Option(10, help="Maximum recent briefing runs to include."),
+):
+    """Show recent briefing runs with audit status."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    episodes = store.list_episodes(config.id, limit=limit)
+    rows = [
+        collect_history_row(
+            episode_name=str(row["name"]),
+            created_at=str(row["created_at"]),
+            episode_dir=config.output_dir / str(row["name"]),
+        )
+        for row in episodes
+    ]
+    typer.echo(render_history_index(rows))
+
+
+@app.command()
+def doctor(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    skip_ingest: bool = typer.Option(
+        False,
+        "--skip-ingest",
+        help="Skip live source ingest checks.",
+    ),
+    studio_config: Path = typer.Option(
+        Path("config/config_openai.json"),
+        help="Studio config used for render preflight checks.",
+    ),
+):
+    """Run a preflight check for the current briefing workspace."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    store.upsert_sources(config.id, config.sources)
+
+    lines = [
+        f"Workspace: {config.id}",
+        f"Template: {config.template}",
+        f"Render backend: {config.render_backend}",
+        f"Default render profile: {config.default_render_profile}",
+        f"Media transcription provider: {config.media_transcription_provider}",
+        f"Configured sources: {len(config.sources)}",
+        "",
+        "Checks:",
+    ]
+
+    source_rows = store.list_source_rows(config.id)
+    source_statuses = []
+    for row in source_rows:
+        last_fetched_at = (
+            datetime.fromisoformat(str(row["last_fetched_at"]))
+            if row["last_fetched_at"] is not None
+            else None
+        )
+        summary = summarize_source_status(
+            source_id=display_note_id(config.id, str(row["id"])),
+            label=str(row["label"]),
+            source_type=str(row["type"]),
+            enabled=bool(row["enabled"]),
+            item_count=int(row["item_count"]),
+            last_fetched_at=last_fetched_at,
+            stale_after_hours=config.stale_after_hours,
+        )
+        source_statuses.append(summary.status)
+    lines.append(
+        "- Source health: "
+        + (", ".join(source_statuses) if source_statuses else "no configured sources")
+    )
+
+    missing_envs: list[str] = []
+    for source in config.sources:
+        if not source.enabled:
+            continue
+        if source.type == "imap":
+            for env_name in [source.username_env, source.password_env]:
+                if env_name and not os.getenv(env_name):
+                    missing_envs.append(env_name)
+        if source.type in {"gmail", "google_calendar", "google_tasks"}:
+            token_path, client_secret_path = _resolve_google_oauth_paths(source)
+            if not client_secret_path.exists():
+                missing_envs.append(str(client_secret_path))
+            if not token_path.exists():
+                missing_envs.append(str(token_path))
+        if source.type == "media" and _find_media_sidecar(source.path) is None:
+            if config.media_transcription_provider == "openai" and not os.getenv("OPENAI_API_KEY"):
+                missing_envs.append("OPENAI_API_KEY")
+            elif config.media_transcription_provider == "local" and not _local_whisper_available():
+                missing_envs.append("whisper")
+            elif (
+                config.media_transcription_provider == "auto"
+                and not _local_whisper_available()
+                and not os.getenv("OPENAI_API_KEY")
+            ):
+                missing_envs.extend(["whisper", "OPENAI_API_KEY"])
+    lines.append(
+        "- Credentials: "
+        + ("missing " + ", ".join(sorted(set(missing_envs))) if missing_envs else "ok")
+    )
+
+    studio_config_issues = validate_studio_config_path(studio_config)
+    if studio_config.exists():
+        studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
+        backend = build_render_backend(config)
+        studio_missing_envs = backend.validate(studio)
+        if studio_missing_envs:
+            studio_config_issues.append(
+                "missing render credentials: " + ", ".join(sorted(set(studio_missing_envs)))
+            )
+    lines.append(
+        "- Render preflight: "
+        + ("ok" if not studio_config_issues else "; ".join(studio_config_issues))
+    )
+
+    if skip_ingest:
+        lines.append("- Ingest check: skipped")
+    else:
+        _, report = ingest_sources_with_report(config, continue_on_error=True)
+        ingest_failures = [source for source in report.source_reports if source.error]
+        ok_count = len([source for source in report.source_reports if not source.error])
+        lines.append(
+            "- Ingest check: "
+            + (
+                f"{ok_count} ok in {report.total_duration_seconds:.2f}s"
+                if not ingest_failures
+                else f"{ok_count} ok, {len(ingest_failures)} failed in {report.total_duration_seconds:.2f}s; "
+                + "; ".join(f"{source.source_id}: {source.error}" for source in ingest_failures)
+            )
+        )
+
+    latest_episode = store.list_episodes(config.id, limit=1)
+    if latest_episode:
+        latest_name = str(latest_episode[0]["name"])
+        validation_path = config.output_dir / latest_name / "render_validation.json"
+        if validation_path.exists():
+            validation = json.loads(validation_path.read_text(encoding="utf-8"))
+            latest_status = "passed" if not validation.get("missing_labels") else "failed"
+        else:
+            latest_status = "no-validation"
+        lines.append(f"- Latest run: {latest_name} ({latest_status})")
+    else:
+        lines.append("- Latest run: none")
+
+    typer.echo("\n".join(lines))
+
+
+@app.command()
+def schedule(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    hour: int = typer.Option(7, min=0, max=23, help="24-hour local hour for launchd."),
+    minute: int = typer.Option(0, min=0, max=59, help="Minute for launchd."),
+    label: str = typer.Option(
+        "com.neuralnoise.brief",
+        help="launchd label to use in the generated plist.",
+    ),
+    render_profile: Literal["balanced", "fast", "hq"] | None = typer.Option(
+        None,
+        help="Override render profile in the generated command.",
+    ),
+    studio_config: Path = typer.Option(
+        Path("config/config_openai.json"),
+        help="Studio config path for the generated scheduled command.",
+    ),
+):
+    """Print a launchd plist snippet and command for scheduled runs."""
+    config = load_config(config_path)
+    profile = render_profile or config.default_render_profile
+    run_cmd = (
+        f"cd ~/DevVault/neuralnoise && "
+        f"uv run --no-sync --no-dev nn brief doctor --config {config_path} --studio-config {studio_config} && "
+        f"uv run --no-sync --no-dev nn brief run --render --render-profile {profile} --config {config_path} --studio-config {studio_config}"
+    )
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>{run_cmd}</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>{hour}</integer>
+    <key>Minute</key>
+    <integer>{minute}</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/{label}.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/{label}.err.log</string>
+</dict>
+</plist>"""
+    typer.echo("Command:")
+    typer.echo(run_cmd)
+    typer.echo("")
+    typer.echo("launchd plist:")
+    typer.echo(plist)
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(..., help="Question to answer from the saved workspace."),
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    limit: int = typer.Option(6, help="Maximum notes/items to retrieve."),
+    item_limit: int = typer.Option(250, help="Maximum stored items to search."),
+    model: str = typer.Option("gpt-4o-mini", help="OpenAI model for synthesis."),
+    no_llm: bool = typer.Option(
+        False,
+        "--no-llm",
+        help="Only print retrieved context without synthesis.",
+    ),
+    save_note_title: str | None = typer.Option(
+        None,
+        "--save-note",
+        help="Save the synthesized answer as a note with this title.",
+    ),
+):
+    """Ask a grounded question against saved notes and stored source items."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    notes = [note_from_row(config.id, row) for row in store.list_notes(config.id, limit=50)]
+    items = [
+        item_from_row(config.id, row)
+        for row in store.list_items(config.id, limit=item_limit)
+    ]
+    hits = search_briefing_context(question, items=items, notes=notes, limit=limit)
+
+    if no_llm:
+        typer.echo(render_context_report(question, hits))
+        return
+
+    try:
+        answer = synthesize_answer(question, hits, model=model)
+    except Exception as exc:
+        typer.secho(f"Ask failed: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(1) from exc
+
+    typer.echo(answer)
+
+    if save_note_title:
+        note_id = _slugify(save_note_title)
+        store.add_note(
+            config.id,
+            BriefingNote(
+                id=note_id,
+                title=save_note_title,
+                content=answer,
+                tags=["ask-answer"],
+            ),
+        )
+        typer.secho(f"Saved answer as note {note_id}", fg=typer.colors.GREEN)
+
+
+@source_app.command("status")
+def source_status(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    stale_after_hours: int = typer.Option(
+        72,
+        "--stale-after-hours",
+        help="Mark a source stale when it has not produced items within this many hours.",
+    ),
+):
+    """Show source activity and staleness for the current briefing workspace."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    rows = store.list_source_rows(config.id)
+    if not rows:
+        typer.echo("No configured sources found.")
+        return
+
+    headers = ["Source", "Type", "Status", "Items", "Last Fetch", "Age(h)"]
+    table_rows: list[list[str]] = []
+    for row in rows:
+        last_fetched_at = (
+            datetime.fromisoformat(str(row["last_fetched_at"]))
+            if row["last_fetched_at"] is not None
+            else None
+        )
+        summary = summarize_source_status(
+            source_id=display_note_id(config.id, str(row["id"])),
+            label=str(row["label"]),
+            source_type=str(row["type"]),
+            enabled=bool(row["enabled"]),
+            item_count=int(row["item_count"]),
+            last_fetched_at=last_fetched_at,
+            stale_after_hours=stale_after_hours,
+        )
+        table_rows.append(
+            [
+                f"{summary.id} ({summary.label})",
+                summary.type,
+                summary.status,
+                str(summary.item_count),
+                summary.last_fetched_at.isoformat() if summary.last_fetched_at else "never",
+                f"{summary.age_hours:.1f}" if summary.age_hours is not None else "n/a",
+            ]
+        )
+
+    widths = [
+        max(len(header), *(len(record[index]) for record in table_rows))
+        for index, header in enumerate(headers)
+    ]
+    header_line = "  ".join(
+        header.ljust(widths[index]) for index, header in enumerate(headers)
+    )
+    separator_line = "  ".join("-" * widths[index] for index in range(len(headers)))
+    body_lines = [
+        "  ".join(value.ljust(widths[index]) for index, value in enumerate(record))
+        for record in table_rows
+    ]
+    typer.echo("\n".join([header_line, separator_line, *body_lines]))
+
+
+@app.command()
+def serve(
+    directory: Path = typer.Option(
+        Path("output"),
+        "--directory",
+        help="Directory to serve over HTTP.",
+    ),
+    host: str = typer.Option("127.0.0.1", help="Host interface to bind."),
+    port: int = typer.Option(8787, help="Port to bind."),
+):
+    """Serve local briefing artifacts for private feed testing."""
+    handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
+    server = ThreadingHTTPServer((host, port), handler)
+    typer.secho(
+        f"Serving {directory} at http://{host}:{port}",
+        fg=typer.colors.GREEN,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        typer.echo("Stopping briefing server")
+
+
+@note_app.command("add")
+def note_add(
+    content: str | None = typer.Argument(
+        None,
+        help="Note content. Omit when using --file.",
+    ),
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    title: str = typer.Option(..., "--title", help="Short note title."),
+    note_id: str | None = typer.Option(
+        None,
+        "--id",
+        help="Stable local note id. Defaults to a slug from the title.",
+    ),
+    file: Path | None = typer.Option(
+        None,
+        "--file",
+        help="Read note content from a file.",
+    ),
+    tags: list[str] = typer.Option(
+        None,
+        "--tag",
+        help="Optional note tags. Repeat for multiple tags.",
+    ),
+):
+    """Save a note into the local briefing workspace."""
+    if content is None and file is None:
+        typer.secho("Provide note content or use --file.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    if content is not None and file is not None:
+        typer.secho("Use either direct content or --file, not both.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    note_content = file.read_text(encoding="utf-8") if file else content or ""
+    local_note_id = note_id or _slugify(title)
+    note = BriefingNote(
+        id=local_note_id,
+        title=title,
+        content=note_content.strip(),
+        tags=tags or [],
+    )
+    store.add_note(config.id, note)
+    typer.secho(
+        f"Saved note {local_note_id} to briefing workspace {config.id}",
+        fg=typer.colors.GREEN,
+    )
+
+
+@note_app.command("list")
+def note_list(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+    limit: int = typer.Option(20, help="Maximum notes to display."),
+):
+    """List saved notes for the local briefing workspace."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    rows = store.list_notes(config.id, limit=limit)
+    if not rows:
+        typer.echo("No saved notes found.")
+        return
+
+    for row in rows:
+        note = note_from_row(config.id, row)
+        typer.echo(f"{note.id}\t{note.created_at.isoformat()}\t{note.title}")
+
+
+@note_app.command("show")
+def note_show(
+    note_id: str = typer.Argument(..., help="Local note id to display."),
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH,
+        "--config",
+        help="Path to the briefing TOML config.",
+    ),
+):
+    """Show a saved note."""
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    row = store.get_note(config.id, note_id)
+    if row is None:
+        typer.secho(f"Note {note_id} not found.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+    note = note_from_row(config.id, row)
+    typer.echo(f"# {note.title}")
+    typer.echo(f"id: {display_note_id(config.id, str(row['id']))}")
+    typer.echo(f"tags: {', '.join(note.tags) if note.tags else 'N/A'}")
+    typer.echo("")
+    typer.echo(note.content)
+
+
+def _slugify(value: str) -> str:
+    slug = "".join(char.lower() if char.isalnum() else "-" for char in value).strip("-")
+    return "-".join(part for part in slug.split("-") if part) or "note"
+
+
+def _latest_ingest_report_path(config) -> Path:
+    return config.database_path.parent / "ingest-latest.json"

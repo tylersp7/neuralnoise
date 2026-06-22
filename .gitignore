@@ -110,6 +110,9 @@ Thumbs.db
 .cursorrules
 
 # Project-specific
+.neuralnoise/
+briefing.toml
+briefing_sources/
 chroma/
 data/
 output/

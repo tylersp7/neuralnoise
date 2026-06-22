@@ -90,16 +90,10 @@ class PodcastStudio:
         print(f"DEBUG - Content length: {len(content) if content else 0}")
         print(f"DEBUG - Content preview: {content[:100] if content else 'None'}")
 
-        #
-        # WIP: adapt the DocumentAgent to handle the content directly.
-        # For now, we're in charge of the content extraction
-        #
-        content_path = self.work_dir / "content.md"
-
         # Prepare initial message using the user message template with content properly embedded
         self.prompt_manager.update_prompt(
             PromptType.USER_MESSAGE,
-            content_path=content_path,
+            content=content,
         )
         initial_message = self.prompt_manager.get_prompt(PromptType.USER_MESSAGE)
 
