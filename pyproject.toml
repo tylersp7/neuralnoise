@@ -72,6 +72,12 @@ google = [
     "google-auth>=2.23.0",
     "google-auth-oauthlib>=1.2.0",
 ]
+# Free/keyless local-ish TTS render path (synthesize a dialogue script to audio).
+# Imported lazily, so the rest of the CLI works without it.
+# Install with: uv sync --extra edge
+edge = [
+    "edge-tts>=7.0.0",
+]
 
 [build-system]
 requires = ["hatchling"]

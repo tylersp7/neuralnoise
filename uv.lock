@@ -746,6 +746,21 @@ wheels = [
 ]
 
 [[package]]
+name = "edge-tts"
+version = "7.2.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "certifi" },
+    { name = "tabulate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/3f/60/afbf548b43c78355e03926c6b1fff7500303a2da4d84db9e1324119e21ae/edge_tts-7.2.8.tar.gz", hash = "sha256:fcf185a0d527a0d2d003f9d5841facc1d5e0e7b3b88d5df9c32990402c6b8cd0", size = 27875, upload-time = "2026-03-22T19:57:50.962Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8c/2b/a8cb687b92a2690d2ad171f0c2fd1c8f18690363cca7618bab2bbe4cdf2b/edge_tts-7.2.8-py3-none-any.whl", hash = "sha256:361fe48ce7ef613adbe30f664e3765dd71029c6cb57427279eff8ad6df2eb211", size = 31026, upload-time = "2026-03-22T19:57:49.672Z" },
+]
+
+[[package]]
 name = "elevenlabs"
 version = "2.49.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2219,6 +2234,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+edge = [
+    { name = "edge-tts" },
+]
 google = [
     { name = "google-api-python-client" },
     { name = "google-auth" },
@@ -2251,6 +2269,7 @@ requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.3" },
     { name = "crawl4ai", specifier = "==0.4.0" },
     { name = "docker", marker = "extra == 'local'", specifier = ">=7.1.0" },
+    { name = "edge-tts", marker = "extra == 'edge'", specifier = ">=7.0.0" },
     { name = "elevenlabs", specifier = ">=1.10.0" },
     { name = "google-api-python-client", marker = "extra == 'google'", specifier = ">=2.100.0" },
     { name = "google-auth", marker = "extra == 'google'", specifier = ">=2.23.0" },
@@ -2271,7 +2290,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12.5" },
     { name = "youtube-transcript-api", specifier = ">=0.6.2" },
 ]
-provides-extras = ["local", "streamlit", "google"]
+provides-extras = ["local", "streamlit", "google", "edge"]
 
 [package.metadata.requires-dev]
 dev = [
