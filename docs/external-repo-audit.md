@@ -1,5 +1,7 @@
 # External Repo Audit
 
+> **Update 2026-06-22:** A deeper, **code-verified** pass (each repo cloned and read, with "does it do what it says" verdicts and license analysis) now lives in [`research/`](research/README.md). It confirms this document's conclusion — the same three best near-term transfers — and adds a prioritized, license-clean backlog. Notably it found several headline features here are stubs or vaporware (hexu's "anti-churn memory" is unbuilt; AI-Powered-Email-Summarizer is an empty README; inbox-forge's Excel export is dead code). Treat `research/` as the current source of truth; this file remains the original README-level survey.
+
 ## Goal
 
 Review adjacent audio, briefing, research, and summarization repos for features or workflows that would materially improve `neuralnoise` as a local-first personal briefing system.
