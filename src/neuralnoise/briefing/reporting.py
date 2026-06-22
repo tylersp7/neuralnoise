@@ -163,16 +163,10 @@ def write_episode_html(
         f"<li><strong>{html.escape(item.source_label)} / {html.escape(item.title)}</strong>: {html.escape(' '.join(item.content.split())[:220])}</li>"
         for item in episode.items
     ) or "<li>None</li>"
-    citations_html = "".join(
-        (
-            "<li>"
-            f"<strong>[{html.escape(citation.label)}]</strong> {html.escape(citation.title)}"
-            f" <span>({html.escape(citation.kind)})</span>"
-            f"{f' <a href=\"{html.escape(citation.url)}\">link</a>' if citation.url else ''}"
-            "</li>"
-        )
-        for citation in episode.citations
-    ) or "<li>None</li>"
+    citations_html = (
+        "".join(_citation_list_item(citation) for citation in episode.citations)
+        or "<li>None</li>"
+    )
     warnings_html = "".join(f"<li>{html.escape(warning)}</li>" for warning in warnings) or "<li>None</li>"
 
     content = f"""<!doctype html>
@@ -254,3 +248,17 @@ def write_episode_html(
 """
     output_path.write_text(content, encoding="utf-8")
     return output_path
+
+
+def _citation_list_item(citation) -> str:
+    link = ""
+    if citation.url:
+        # Single-quoted href avoids backslash escapes (Python 3.11-safe f-string).
+        link = f" <a href='{html.escape(citation.url)}'>link</a>"
+    return (
+        "<li>"
+        f"<strong>[{html.escape(citation.label)}]</strong> {html.escape(citation.title)}"
+        f" <span>({html.escape(citation.kind)})</span>"
+        f"{link}"
+        "</li>"
+    )
