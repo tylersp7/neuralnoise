@@ -16,11 +16,13 @@ Advance the three confirmed near-term transfers, plus license-clean cross-cuttin
 | T1 — preprocessing utilities | ✅ shipped | `preprocessing.py` (23 tests); `strip_llm_artifacts` wired into `ask` |
 | T2 — preference-learning ranker | ✅ shipped | `preferences.py` + ratings table + `nn brief rate` + scoring wiring (14 tests) |
 | T3 — mode-specific planning + model-by-role | ✅ shipped | `blueprints.py` typed sections + outline artifact + `ModelRoles` (13 tests) |
-| T4 — richer preprocessing | 🟡 partial | translation gate + chunker shipped (`translation.py`, 9 tests); **remaining:** subtitle fast-path, `<podcast:transcript>` chain, LLM-translation call, faster-whisper config, summary cache, vision OCR |
-| T5 — output / TTS | ⬜ not started | two-host prompt, structured script schema, per-line fail-loud, edge-tts/OmniVoice backends, esperanto spike |
-| T6 — calendar fusion + connectors + cross-cutting | 🟡 partial | Reddit/HN connectors + no-reply filter + anti-padding directive shipped (8 tests); RSS recency fallback already existed; **remaining:** calendar/task fusion (wire `coverage_gaps` into doctor/audit + a fusion path), Gmail metadata-only fetch |
+| T4 — richer preprocessing | 🟡 partial | shipped: translation gate + chunker + `translate_text` (injectable client), summary cache (`summary_cache` table + key). **remaining:** subtitle fast-path + `<podcast:transcript>` chain (need yt-dlp/network fixtures), wiring `translate_text`/cache into the ingest media path, faster-whisper config, vision OCR |
+| T5 — output / TTS | 🟡 partial | shipped: two-host persona prompt (conversation mode), structured `Script`/`ScriptLine` schema + tolerant parser + transcript. **remaining:** edge-tts/OmniVoice render backends + per-line fail-loud (need new deps + a live local TTS backend to verify), `esperanto` spike |
+| T6 — calendar fusion + connectors + cross-cutting | 🟡 partial | shipped: Reddit/HN connectors, no-reply filter, anti-padding directive, `coverage_gaps` warnings in `run`; RSS recency fallback already existed. **remaining:** Gmail metadata-only fetch, a dedicated calendar/task fusion path |
 
-All shipped work is committed + pushed to `origin/main`; full suite green (117 tests).
+All shipped work is committed + pushed to `origin/main`; full suite green (132 tests). Also fixed a pre-existing Python-3.11 f-string SyntaxError in `reporting.py`.
+
+The remaining items in T4/T5/T6 share one trait: they need an external dependency or live service (yt-dlp subtitle download, a running edge-tts/OmniVoice TTS backend, a live Gmail fetch) to verify honestly, so they're left as focused integration follow-ups rather than committed untested.
 
 ## Current-state anchors (verified)
 
