@@ -9,6 +9,19 @@ Advance the three confirmed near-term transfers, plus license-clean cross-cuttin
 2. **Calendar & task sources** — *use* the existing connectors in planning (we already fetch them).
 3. **Richer preprocessing** — OCR, translation, and smarter transcript acquisition.
 
+## Implementation status (updated 2026-06-22)
+
+| Tranche | Status | Notes |
+|---|---|---|
+| T1 — preprocessing utilities | ✅ shipped | `preprocessing.py` (23 tests); `strip_llm_artifacts` wired into `ask` |
+| T2 — preference-learning ranker | ✅ shipped | `preferences.py` + ratings table + `nn brief rate` + scoring wiring (14 tests) |
+| T3 — mode-specific planning + model-by-role | ✅ shipped | `blueprints.py` typed sections + outline artifact + `ModelRoles` (13 tests) |
+| T4 — richer preprocessing | 🟡 partial | translation gate + chunker shipped (`translation.py`, 9 tests); **remaining:** subtitle fast-path, `<podcast:transcript>` chain, LLM-translation call, faster-whisper config, summary cache, vision OCR |
+| T5 — output / TTS | ⬜ not started | two-host prompt, structured script schema, per-line fail-loud, edge-tts/OmniVoice backends, esperanto spike |
+| T6 — calendar fusion + connectors + cross-cutting | 🟡 partial | Reddit/HN connectors + no-reply filter + anti-padding directive shipped (8 tests); RSS recency fallback already existed; **remaining:** calendar/task fusion (wire `coverage_gaps` into doctor/audit + a fusion path), Gmail metadata-only fetch |
+
+All shipped work is committed + pushed to `origin/main`; full suite green (117 tests).
+
 ## Current-state anchors (verified)
 
 - Scoring: `ingest.score_items()` (ingest.py:203) — additive, transparent via `BriefingItem.score_reasons`; `_apply_diversity_penalty` (ingest.py:323); dedupe `dedupe_items()` + `_dedupe_key()` (ingest.py:298/1230).
