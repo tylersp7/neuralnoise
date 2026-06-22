@@ -299,7 +299,26 @@ def run(
     write_episode_html(episode, episode_dir / "summary.html")
     typer.secho(f"Wrote briefing bundle to {episode_dir}", fg=typer.colors.GREEN)
 
-    if render:
+    if render and config.render_backend == "edge":
+        backend = build_render_backend(config)
+        missing_render_envs = backend.validate()
+        if missing_render_envs:
+            typer.secho(
+                "Render prerequisites missing: " + ", ".join(missing_render_envs),
+                fg=typer.colors.RED,
+            )
+            raise typer.Exit(1)
+        artifacts = backend.render(
+            episode.name,
+            episode.content_markdown,
+            episode_dir,
+            only_script=only_script,
+        )
+        typer.echo("Rendered artifacts:")
+        for label, path in artifacts.items():
+            typer.echo(f"- {label}: {path}")
+        typer.secho("Rendered briefing with edge-tts", fg=typer.colors.GREEN)
+    elif render:
         studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
         backend = build_render_backend(config)
         missing_render_envs = backend.validate(studio)

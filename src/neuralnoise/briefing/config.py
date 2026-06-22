@@ -27,6 +27,9 @@ source_diversity_penalty = 0.35
 preference_learning_enabled = false
 preference_half_life_days = 30.0
 min_ratings = 5
+# render_backend: "neuralnoise" (AG2 multi-agent + studio TTS) or "edge"
+# (free/keyless edge-tts; needs the `edge` extra + OPENAI_API_KEY for the
+# dialogue-script step). See docs/local-huxe-quickstart.md.
 render_backend = "neuralnoise"
 
 # Optional per-role model overrides (cheap planner + premium script, etc.).

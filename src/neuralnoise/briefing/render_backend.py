@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
 
 from neuralnoise.briefing.models import BriefingConfig
+from neuralnoise.briefing.script import parse_dialogue_script
+from neuralnoise.briefing.tts_edge import (
+    DEFAULT_VOICES,
+    CombineFn,
+    SynthFn,
+    synthesize_script,
+)
 from neuralnoise.models import Speaker, StudioConfig
 from neuralnoise.studio import generate_podcast_episode
 
@@ -61,7 +70,94 @@ class NeuralNoiseRenderBackend:
             ) from exc
 
 
+ScriptFn = Callable[[str], str]
+
+
+class EdgeTTSRenderBackend:
+    """Render via a free LLM dialogue-script step + edge-tts synthesis.
+
+    Unlike the NeuralNoise backend (which generates its own script.json), this
+    backend turns the briefing prompt into a two-host dialogue, then synthesizes
+    it with edge-tts, writing artifacts directly into the episode directory.
+    The script LLM call and the synth/combine functions are injectable for tests.
+    """
+
+    def __init__(
+        self,
+        config: BriefingConfig,
+        *,
+        script_fn: ScriptFn | None = None,
+        synth_fn: SynthFn | None = None,
+        combine_fn: CombineFn | None = None,
+        voices: dict[str, str] | None = None,
+    ) -> None:
+        self.config = config
+        self._script_fn = script_fn
+        self._synth_fn = synth_fn
+        self._combine_fn = combine_fn
+        self._voices = voices or DEFAULT_VOICES
+
+    def validate(self) -> list[str]:
+        # edge-tts is keyless; the dialogue-script step needs OpenAI (unless a
+        # script_fn is injected).
+        if self._script_fn is None and os.getenv("OPENAI_API_KEY") is None:
+            return ["OPENAI_API_KEY"]
+        return []
+
+    def render(
+        self,
+        episode_name: str,
+        content_markdown: str,
+        episode_dir: Path,
+        *,
+        only_script: bool = False,
+    ) -> dict[str, Path]:
+        script_fn = self._script_fn or self._generate_script
+        dialogue = script_fn(content_markdown)
+        script = parse_dialogue_script(dialogue, title=episode_name)
+        if not script.lines:
+            raise RuntimeError(
+                "edge render: the generated script had no [HOST_A]/[HOST_B] dialogue lines."
+            )
+
+        episode_dir.mkdir(parents=True, exist_ok=True)
+        script_path = episode_dir / "script.txt"
+        transcript_path = episode_dir / "transcript.md"
+        script_path.write_text(dialogue.strip() + "\n", encoding="utf-8")
+        transcript_path.write_text(script.to_transcript() + "\n", encoding="utf-8")
+        artifacts = {"script": script_path, "transcript": transcript_path}
+
+        if not only_script:
+            audio_path = synthesize_script(
+                script,
+                self._voices,
+                episode_dir / "output.mp3",
+                synth_fn=self._synth_fn,
+                combine_fn=self._combine_fn,
+            )
+            artifacts["audio"] = audio_path
+        return artifacts
+
+    def _generate_script(self, content_markdown: str) -> str:
+        from openai import OpenAI
+
+        model = self.config.model_for("script", "gpt-4o-mini")
+        client = OpenAI()
+        prompt = (
+            "Write a natural two-host audio dialogue from the briefing material below. "
+            "Mark every turn with `[HOST_A]:` or `[HOST_B]:` at the start of the line. "
+            "HOST_A is the analyst; HOST_B is the curious co-host. Ground every claim in "
+            "the cited material, keep it concise and conversational, and do not invent "
+            "specifics or read out raw URLs.\n\n"
+            f"{content_markdown}"
+        )
+        response = client.responses.create(model=model, input=prompt)
+        return response.output_text
+
+
 def build_render_backend(config: BriefingConfig) -> RenderBackend:
+    if config.render_backend == "edge":
+        return EdgeTTSRenderBackend(config)
     return NeuralNoiseRenderBackend(config)
 
 

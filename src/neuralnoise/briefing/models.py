@@ -34,7 +34,7 @@ BriefingTemplate = Literal[
 RenderProfile = Literal["balanced", "fast", "hq"]
 TranscriptionProvider = Literal["auto", "openai", "local"]
 EmailSummaryMode = Literal["full", "key-points", "action-items", "sender-digest"]
-RenderBackend = Literal["neuralnoise"]
+RenderBackend = Literal["neuralnoise", "edge"]
 
 
 class BriefingSource(BaseModel):

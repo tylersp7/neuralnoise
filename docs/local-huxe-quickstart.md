@@ -228,7 +228,23 @@ uv run --no-sync --no-dev nn brief run --render --render-profile fast
 uv run --no-sync --no-dev nn brief run --render --render-profile hq
 ```
 
-The current render backend remains `neuralnoise`, but the briefing layer now treats it as an explicit backend surface rather than an implicit direct call.
+The current default render backend is `neuralnoise`, but the briefing layer treats it as an explicit backend surface.
+
+### Free/local audio with edge-tts
+
+Set `render_backend = "edge"` in `briefing.toml` for a free, keyless audio path:
+
+```bash
+uv sync --extra edge
+uv run --no-sync --no-dev nn brief run --render
+```
+
+The `edge` backend turns the briefing into a two-host dialogue (one OpenAI call
+for the script — `OPENAI_API_KEY` required), then synthesizes it with edge-tts
+(no TTS key needed) into `output/briefings/<episode>/output.mp3`. Synthesis is
+per-line and fails loud, so a missing line errors rather than producing a silent
+episode. Default voices are `en-US-AndrewNeural` (HOST_A) / `en-US-AvaNeural`
+(HOST_B). Use `--only-script` to write just the dialogue without audio.
 
 ## Audit A Briefing
 
