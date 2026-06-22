@@ -304,5 +304,7 @@ That generated command now includes both a doctor pass and the explicit studio c
 
 ## OAuth Notes
 
-Read-only Gmail API OAuth and Google Calendar OAuth are still roadmap items, not live connectors.
-The starter config still keeps IMAP/manual/RSS as the simplest working path, but Gmail API and Google Calendar read-only connectors now exist behind explicit OAuth setup.
+Read-only Gmail API, Google Calendar, and Google Tasks OAuth connectors are live (install the
+`google` extra, then run `nn brief google-oauth-setup`). They stay read-only and feed the same
+ranking and planning flow as every other source.
+The starter config still keeps IMAP/manual/RSS as the simplest zero-OAuth working path.

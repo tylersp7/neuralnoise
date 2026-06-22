@@ -89,8 +89,8 @@ include = [
 ]
 
 
-[tool.uv]
-dev-dependencies = [
+[dependency-groups]
+dev = [
     "ipdb>=0.13.13",
     "ipykernel>=6.29.5",
     "ipython>=8.28.0",
