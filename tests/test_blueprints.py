@@ -111,6 +111,20 @@ def test_build_episode_plan_populates_outline():
     assert assigned == selected_ids
 
 
+def test_conversation_mode_includes_two_host_persona_framing():
+    config = BriefingConfig(id="daily", template="conversation", max_items=5)
+    plan = build_episode_plan(config, [_item("1"), _item("2")])
+    content = plan.content_markdown
+    assert "HOST_A is the analyst" in content
+    assert "Do not quote sensitive email or calendar content verbatim" in content
+
+
+def test_digest_mode_omits_host_framing():
+    config = BriefingConfig(id="daily", template="digest", max_items=5)
+    plan = build_episode_plan(config, [_item("1")])
+    assert "HOST_A is the analyst" not in plan.content_markdown
+
+
 def test_write_episode_artifacts_emits_outline_json(tmp_path: Path):
     config = BriefingConfig(id="daily", template="digest", output_dir=tmp_path / "out")
     plan = build_episode_plan(config, [_item("1"), _item("2")])

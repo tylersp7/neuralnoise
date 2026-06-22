@@ -924,7 +924,8 @@ output_dir = "{tmp_path / "output"}"
 
     assert episode.template == "conversation"
     assert "two-host conversational audio briefing" in episode.content_markdown
-    assert "HOST_A is analytical" in episode.content_markdown
+    assert "HOST_A is the analyst" in episode.content_markdown
+    assert "Do not quote sensitive email or calendar content verbatim" in episode.content_markdown
     assert episode.blueprint[0] == "Open with HOST_A framing the top development or question."
 
 

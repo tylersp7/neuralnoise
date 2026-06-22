@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from neuralnoise.briefing.blueprints import (
     assign_items_to_sections,
     blueprint_steps,
+    conversation_host_framing,
     item_kind,
     kind_rank,
 )
@@ -106,15 +107,7 @@ def render_episode_markdown(
     ]
 
     if template == "conversation":
-        lines.extend(
-            [
-                "Host framing:",
-                "- HOST_A is analytical, connective, and calm.",
-                "- HOST_B is curious, practical, and conversational.",
-                "- Alternate the hosts naturally and keep the dialogue grounded in the cited material.",
-                "",
-            ]
-        )
+        lines.extend([*conversation_host_framing(), ""])
 
     lines.extend(
         [

@@ -58,6 +58,25 @@ MODE_SECTIONS: dict[str, list[SectionSpec]] = {
 }
 
 
+# Two-host conversational framing, adapted from hexu's daily-briefing-system.md
+# + two-host-personas.md (MIT). Used for the `conversation` template.
+CONVERSATION_HOST_FRAMING: list[str] = [
+    "Host framing (two recurring hosts):",
+    "- HOST_A is the analyst: calm, connective, frames why each item matters.",
+    "- HOST_B is the curious co-host: practical, asks the listener's questions, surfaces tensions.",
+    "- Alternate the hosts naturally with clear hand-offs; avoid long monologues.",
+    "- Keep every claim grounded in the cited material; do not invent specifics.",
+    "Privacy and tone:",
+    "- Do not quote sensitive email or calendar content verbatim; summarize it.",
+    "- Name senders and attendees sparingly, only when it adds value.",
+    "- Keep a warm, concise, conversational pace suited to audio.",
+]
+
+
+def conversation_host_framing() -> list[str]:
+    return list(CONVERSATION_HOST_FRAMING)
+
+
 def mode_sections(template: str) -> list[SectionSpec]:
     return MODE_SECTIONS.get(template, MODE_SECTIONS["digest"])
 
