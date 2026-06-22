@@ -5,6 +5,12 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from neuralnoise.briefing.blueprints import (
+    assign_items_to_sections,
+    blueprint_steps,
+    item_kind,
+    kind_rank,
+)
 from neuralnoise.briefing.citations import (
     build_episode_citations,
     citation_for_item,
@@ -31,7 +37,8 @@ def build_episode_plan(
     selected_notes = notes[: config.max_notes] if notes else []
     episode_name = f"{config.id}-briefing-{local_now:%Y-%m-%d}"
     title = f"{config.name} - {local_now:%B %-d, %Y}"
-    blueprint = _template_blueprint(config.template)
+    blueprint = blueprint_steps(config.template)
+    outline = assign_items_to_sections(config.template, selected_items)
     citations = build_episode_citations(selected_notes, selected_items)
     content = render_episode_markdown(
         title,
@@ -51,6 +58,7 @@ def build_episode_plan(
         notes=selected_notes,
         citations=citations,
         blueprint=blueprint,
+        outline=outline,
         content_markdown=content,
     )
 
@@ -64,6 +72,13 @@ def write_episode_artifacts(config: BriefingConfig, episode: EpisodePlan) -> Pat
     )
     (episode_dir / "manifest.json").write_text(
         json.dumps(episode.model_dump(mode="json"), indent=2),
+        encoding="utf-8",
+    )
+    (episode_dir / "episode_outline.json").write_text(
+        json.dumps(
+            [section.model_dump(mode="json") for section in episode.outline],
+            indent=2,
+        ),
         encoding="utf-8",
     )
     return episode_dir
@@ -267,7 +282,7 @@ def _select_study_notes_items(config: BriefingConfig, items: list[BriefingItem])
     ranked = sorted(
         items,
         key=lambda item: (
-            _kind_rank(_item_kind(item), ["document", "transcript", "media", "youtube", "manual"]),
+            kind_rank(item_kind(item), ["document", "transcript", "media", "youtube", "manual"]),
             item.score,
             len(item.content),
         ),
@@ -304,7 +319,7 @@ def _take_diverse_items(
 
     for kind in preferred_kinds:
         for item in items:
-            if item.id in used_ids or _item_kind(item) != kind:
+            if item.id in used_ids or item_kind(item) != kind:
                 continue
             if item.source_id in used_sources and len(selected) + 1 < limit:
                 continue
@@ -331,39 +346,6 @@ def _annotate_selected(item: BriefingItem, reason: str) -> BriefingItem:
     return item.model_copy(update={"score_reasons": [*item.score_reasons, reason]})
 
 
-def _item_kind(item: BriefingItem) -> str:
-    category = (item.category or "").lower()
-    source = item.source_id.lower()
-    source_label = item.source_label.lower()
-
-    if category in {"email"} or "gmail" in source or "email" in source or "mail" in source_label:
-        return "email"
-    if category in {"calendar"} or "calendar" in source or "calendar" in source_label:
-        return "calendar"
-    if category in {"tasks"} or "task" in source or "task" in source_label:
-        return "tasks"
-    if category in {"news", "releases", "watch"}:
-        return "news"
-    if category in {"document"} or "document" in source:
-        return "document"
-    if category in {"transcript"} or "transcript" in source:
-        return "transcript"
-    if category in {"media"} or "voice" in source or "media" in source:
-        return "media"
-    if category in {"youtube"} or "youtube" in source:
-        return "youtube"
-    if category in {"manual"} or "manual" in source:
-        return "manual"
-    return "other"
-
-
-def _kind_rank(kind: str, ordered_kinds: list[str]) -> int:
-    try:
-        return len(ordered_kinds) - ordered_kinds.index(kind)
-    except ValueError:
-        return 0
-
-
 def _template_instruction(template: str) -> str:
     if template == "deep-dive":
         return (
@@ -387,39 +369,3 @@ def _template_instruction(template: str) -> str:
             "Emphasize definitions, takeaways, and clear recall-friendly structure."
         )
     return "You are preparing a concise personal audio briefing from the source items below."
-
-
-def _template_blueprint(template: str) -> list[str]:
-    if template == "deep-dive":
-        return [
-            "Open with the core thesis and why it matters.",
-            "Walk through the strongest evidence and source-backed claims.",
-            "Highlight tensions, contradictions, or unresolved questions.",
-            "Close with implications, bets, and what to watch next.",
-        ]
-    if template == "compare":
-        return [
-            "State the comparison target or framing question.",
-            "Lay out the strongest similarities across sources.",
-            "Highlight differences, tradeoffs, and contradictions.",
-            "End with a recommendation or decision lens.",
-        ]
-    if template == "conversation":
-        return [
-            "Open with HOST_A framing the top development or question.",
-            "Have HOST_B pull out the practical implication or listener-facing tension.",
-            "Use alternating turns to connect email, schedule, and news context naturally.",
-            "Close with a short HOST_A takeaway and one thing to watch next.",
-        ]
-    if template == "study-notes":
-        return [
-            "Introduce the topic in plain language.",
-            "Extract definitions, concepts, and key facts.",
-            "Reinforce the highest-value takeaways.",
-            "End with recall-friendly recap prompts.",
-        ]
-    return [
-        "Open with the top developments.",
-        "Explain why they matter right now.",
-        "Close with a short watchlist or next-step lens.",
-    ]

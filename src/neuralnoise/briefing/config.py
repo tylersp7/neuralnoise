@@ -28,6 +28,13 @@ preference_learning_enabled = false
 preference_half_life_days = 30.0
 min_ratings = 5
 render_backend = "neuralnoise"
+
+# Optional per-role model overrides (cheap planner + premium script, etc.).
+# [briefing.models]
+# outline = "gpt-4o-mini"
+# script = "gpt-4o"
+# tts = "tts-1"
+# embedding = "text-embedding-3-small"
 default_render_profile = "balanced"
 media_transcription_provider = "auto"
 database_path = ".neuralnoise/briefing.sqlite3"

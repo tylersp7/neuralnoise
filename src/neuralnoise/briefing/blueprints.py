@@ -1,0 +1,143 @@
+"""Per-mode episode structure: typed section schemas, outline assignment, and
+coverage checks.
+
+Replaces the flat per-template prose blueprint with named sections so each mode
+(digest/deep-dive/compare/study-notes/conversation) has a real, fillable shape
+(deer-flow / open-notebook pattern). Phase-1 outline assignment produces an
+inspectable ``episode_outline.json`` artifact before any script/TTS spend.
+
+Also the home for item-kind classification (moved here from planner so both the
+planner and coverage checks share one definition without a circular import).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from neuralnoise.briefing.models import BriefingItem, OutlineSection
+
+
+@dataclass(frozen=True)
+class SectionSpec:
+    slot: str
+    guidance: str
+
+
+# Guidance strings are kept byte-for-byte identical to the previous
+# planner._template_blueprint so existing episode output is unchanged.
+MODE_SECTIONS: dict[str, list[SectionSpec]] = {
+    "digest": [
+        SectionSpec("top_developments", "Open with the top developments."),
+        SectionSpec("why_it_matters", "Explain why they matter right now."),
+        SectionSpec("watchlist", "Close with a short watchlist or next-step lens."),
+    ],
+    "deep-dive": [
+        SectionSpec("thesis", "Open with the core thesis and why it matters."),
+        SectionSpec("evidence", "Walk through the strongest evidence and source-backed claims."),
+        SectionSpec("tensions", "Highlight tensions, contradictions, or unresolved questions."),
+        SectionSpec("implications", "Close with implications, bets, and what to watch next."),
+    ],
+    "compare": [
+        SectionSpec("framing", "State the comparison target or framing question."),
+        SectionSpec("similarities", "Lay out the strongest similarities across sources."),
+        SectionSpec("differences", "Highlight differences, tradeoffs, and contradictions."),
+        SectionSpec("recommendation", "End with a recommendation or decision lens."),
+    ],
+    "conversation": [
+        SectionSpec("open", "Open with HOST_A framing the top development or question."),
+        SectionSpec("implication", "Have HOST_B pull out the practical implication or listener-facing tension."),
+        SectionSpec("connect", "Use alternating turns to connect email, schedule, and news context naturally."),
+        SectionSpec("takeaway", "Close with a short HOST_A takeaway and one thing to watch next."),
+    ],
+    "study-notes": [
+        SectionSpec("intro", "Introduce the topic in plain language."),
+        SectionSpec("definitions", "Extract definitions, concepts, and key facts."),
+        SectionSpec("takeaways", "Reinforce the highest-value takeaways."),
+        SectionSpec("recap", "End with recall-friendly recap prompts."),
+    ],
+}
+
+
+def mode_sections(template: str) -> list[SectionSpec]:
+    return MODE_SECTIONS.get(template, MODE_SECTIONS["digest"])
+
+
+def blueprint_steps(template: str) -> list[str]:
+    """The prose blueprint (one guidance line per section) for a mode."""
+    return [section.guidance for section in mode_sections(template)]
+
+
+def assign_items_to_sections(
+    template: str,
+    items: list[BriefingItem],
+) -> list[OutlineSection]:
+    """Phase-1 outline: distribute selected items across the mode's sections.
+
+    Round-robin in selection order so every section gets coverage and each item
+    is assigned exactly once (no item is dropped or duplicated).
+    """
+    sections = mode_sections(template)
+    outline = [
+        OutlineSection(slot=section.slot, guidance=section.guidance)
+        for section in sections
+    ]
+    if not sections:
+        return outline
+    for index, item in enumerate(items):
+        outline[index % len(sections)].item_ids.append(item.id)
+    return outline
+
+
+def coverage_gaps(
+    template: str,
+    selected_items: list[BriefingItem],
+    available_items: list[BriefingItem],
+) -> list[str]:
+    """Flag mode-relevant context that was available but didn't make the cut.
+
+    Currently: time-sensitive personal context (calendar/tasks) that exists in
+    the day's pool but isn't represented in a digest/conversation episode.
+    """
+    gaps: list[str] = []
+    if template not in {"digest", "conversation"}:
+        return gaps
+
+    selected_kinds = {item_kind(item) for item in selected_items}
+    available_kinds = {item_kind(item) for item in available_items}
+    for kind, label in (("calendar", "today's calendar"), ("tasks", "open tasks")):
+        if kind in available_kinds and kind not in selected_kinds:
+            gaps.append(f"{label} were available but not included in this {template} episode")
+    return gaps
+
+
+def item_kind(item: BriefingItem) -> str:
+    category = (item.category or "").lower()
+    source = item.source_id.lower()
+    source_label = item.source_label.lower()
+
+    if category in {"email"} or "gmail" in source or "email" in source or "mail" in source_label:
+        return "email"
+    if category in {"calendar"} or "calendar" in source or "calendar" in source_label:
+        return "calendar"
+    if category in {"tasks"} or "task" in source or "task" in source_label:
+        return "tasks"
+    if category in {"news", "releases", "watch"}:
+        return "news"
+    if category in {"document"} or "document" in source:
+        return "document"
+    if category in {"transcript"} or "transcript" in source:
+        return "transcript"
+    if category in {"media"} or "voice" in source or "media" in source:
+        return "media"
+    if category in {"youtube"} or "youtube" in source:
+        return "youtube"
+    if category in {"manual"} or "manual" in source:
+        return "manual"
+    return "other"
+
+
+def kind_rank(kind: str, ordered_kinds: list[str]) -> int:
+    try:
+        return len(ordered_kinds) - ordered_kinds.index(kind)
+    except ValueError:
+        return 0

@@ -71,6 +71,17 @@ class InterestProfile(BaseModel):
     exclude: list[str] = Field(default_factory=list)
 
 
+class ModelRoles(BaseModel):
+    """Per-role model overrides (open-notebook pattern): a cheap planner model
+    with a premium script model, etc. ``None`` falls back to the caller default.
+    """
+
+    outline: str | None = None
+    script: str | None = None
+    tts: str | None = None
+    embedding: str | None = None
+
+
 class BriefingConfig(BaseModel):
     id: str = "default"
     name: str = "Local Daily Brief"
@@ -85,6 +96,7 @@ class BriefingConfig(BaseModel):
     preference_learning_enabled: bool = False
     preference_half_life_days: float = Field(default=30.0, gt=0.0, le=365.0)
     min_ratings: int = Field(default=5, ge=1, le=1000)
+    models: ModelRoles = Field(default_factory=ModelRoles)
     render_backend: RenderBackend = "neuralnoise"
     default_render_profile: RenderProfile = "balanced"
     media_transcription_provider: TranscriptionProvider = "auto"
@@ -95,6 +107,11 @@ class BriefingConfig(BaseModel):
     feed_base_url: str = "http://127.0.0.1:8787"
     interests: InterestProfile = Field(default_factory=InterestProfile)
     sources: list[BriefingSource] = Field(default_factory=list)
+
+    def model_for(self, role: str, default: str | None = None) -> str | None:
+        """Return the configured model for a role (outline/script/tts/embedding),
+        falling back to ``default`` when unset."""
+        return getattr(self.models, role, None) or default
 
 
 class BriefingItem(BaseModel):
@@ -123,6 +140,12 @@ class BriefingCitation(BaseModel):
     snippet: str | None = None
 
 
+class OutlineSection(BaseModel):
+    slot: str
+    guidance: str
+    item_ids: list[str] = Field(default_factory=list)
+
+
 class EpisodePlan(BaseModel):
     name: str
     title: str
@@ -132,6 +155,7 @@ class EpisodePlan(BaseModel):
     notes: list["BriefingNote"] = Field(default_factory=list)
     citations: list[BriefingCitation] = Field(default_factory=list)
     blueprint: list[str] = Field(default_factory=list)
+    outline: list[OutlineSection] = Field(default_factory=list)
     content_markdown: str
 
 
