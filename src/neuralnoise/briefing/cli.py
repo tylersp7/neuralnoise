@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -35,6 +35,7 @@ from neuralnoise.briefing.ingest import (
 )
 from neuralnoise.briefing.models import BriefingNote
 from neuralnoise.briefing.planner import build_episode_plan, write_episode_artifacts
+from neuralnoise.briefing.preferences import PreferenceProfile, Rating, build_profile
 from neuralnoise.briefing.query import (
     render_context_report,
     search_briefing_context,
@@ -273,7 +274,8 @@ def run(
     config = load_config(config_path)
     store = BriefingStore(config.database_path)
     store.init()
-    items, ingest_report = ingest_sources_with_report(config)
+    profile = _load_preference_profile(config, store)
+    items, ingest_report = ingest_sources_with_report(config, profile=profile)
     notes = [note_from_row(config.id, row) for row in store.list_notes(config.id, limit=config.max_notes)]
     episode = build_episode_plan(config, items, notes=notes)
 
@@ -881,6 +883,74 @@ def note_show(
     typer.echo(f"tags: {', '.join(note.tags) if note.tags else 'N/A'}")
     typer.echo("")
     typer.echo(note.content)
+
+
+@app.command()
+def rate(
+    item_id: str = typer.Argument(..., help="Item id (as shown in the episode manifest/content)."),
+    rating: float = typer.Argument(..., help="Star rating 1-5 (5 = more like this)."),
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH, "--config", help="Path to the briefing TOML config."
+    ),
+    signal: str = typer.Option(
+        "explicit",
+        help="Rating signal: explicit | read | skip | replay | save | dismiss.",
+    ),
+):
+    """Record a preference rating for an item to train the ranker.
+
+    Ratings feed the preference-learning ranker (enable it with
+    `preference_learning_enabled = true` in the config).
+    """
+    if signal == "explicit" and not (1.0 <= rating <= 5.0):
+        raise typer.BadParameter("Explicit rating must be between 1 and 5.")
+
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+
+    item = store.get_item(config.id, item_id)
+    if item is None:
+        typer.echo(
+            f"No item found with id '{item_id}'. Run `nn brief run` first, then "
+            "rate an id from the episode manifest/content.md."
+        )
+        raise typer.Exit(code=1)
+
+    store.add_rating(
+        config.id,
+        Rating(
+            item_key=item.id,
+            title=item.title,
+            source_id=item.source_id,
+            category=item.category,
+            rating=float(rating),
+            signal=signal,
+            created_at=datetime.now(timezone.utc),
+        ),
+    )
+    total = len(store.list_ratings(config.id))
+    typer.echo(f"Recorded {signal} rating {rating:g} for '{item.title}'.")
+    if not config.preference_learning_enabled:
+        typer.echo(
+            "Note: preference learning is OFF. Set preference_learning_enabled = true "
+            "in your config to apply ratings to ranking."
+        )
+    elif total < config.min_ratings:
+        typer.echo(
+            f"{total}/{config.min_ratings} ratings collected before preferences influence ranking."
+        )
+
+
+def _load_preference_profile(config, store: BriefingStore) -> PreferenceProfile | None:
+    """Build the preference profile when learning is enabled and warmed up."""
+    if not config.preference_learning_enabled:
+        return None
+    ratings = store.list_ratings(config.id)
+    profile = build_profile(ratings, half_life_days=config.preference_half_life_days)
+    if not profile.is_ready(config.min_ratings):
+        return None
+    return profile
 
 
 def _slugify(value: str) -> str:

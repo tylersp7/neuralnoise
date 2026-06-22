@@ -82,6 +82,9 @@ class BriefingConfig(BaseModel):
     stale_after_hours: int = Field(default=72, ge=1, le=24 * 30)
     news_recency_hours: int = Field(default=72, ge=1, le=24 * 30)
     source_diversity_penalty: float = Field(default=0.35, ge=0.0, le=5.0)
+    preference_learning_enabled: bool = False
+    preference_half_life_days: float = Field(default=30.0, gt=0.0, le=365.0)
+    min_ratings: int = Field(default=5, ge=1, le=1000)
     render_backend: RenderBackend = "neuralnoise"
     default_render_profile: RenderProfile = "balanced"
     media_transcription_provider: TranscriptionProvider = "auto"
@@ -105,6 +108,7 @@ class BriefingItem(BaseModel):
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     score: float = 0.0
     score_reasons: list[str] = Field(default_factory=list)
+    score_breakdown: dict[str, float] = Field(default_factory=dict)
     category: str | None = None
 
 

@@ -4,6 +4,7 @@ import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from neuralnoise.briefing.models import (
     BriefingItem,
@@ -11,6 +12,9 @@ from neuralnoise.briefing.models import (
     BriefingSource,
     EpisodePlan,
 )
+
+if TYPE_CHECKING:
+    from neuralnoise.briefing.preferences import Rating
 
 
 SCHEMA = """
@@ -55,6 +59,18 @@ CREATE TABLE IF NOT EXISTS notes (
     title TEXT NOT NULL,
     content TEXT NOT NULL,
     tags TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ratings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    briefing_id TEXT NOT NULL DEFAULT 'default',
+    item_key TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    source_id TEXT NOT NULL DEFAULT '',
+    category TEXT,
+    rating REAL NOT NULL,
+    signal TEXT NOT NULL DEFAULT 'explicit',
     created_at TEXT NOT NULL
 );
 """
@@ -270,6 +286,70 @@ class BriefingStore:
                 """,
                 (briefing_id, scoped_id),
             ).fetchone()
+
+    def get_item(self, briefing_id: str, item_id: str) -> BriefingItem | None:
+        scoped_id = _scoped_id(briefing_id, item_id)
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, source_id, source_label, title, url, content,
+                       published_at, fetched_at, score, score_reasons
+                FROM items
+                WHERE briefing_id = ? AND id = ?
+                """,
+                (briefing_id, scoped_id),
+            ).fetchone()
+        return item_from_row(briefing_id, row) if row else None
+
+    def add_rating(self, briefing_id: str, rating: Rating) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ratings (
+                    briefing_id, item_key, title, source_id, category,
+                    rating, signal, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    briefing_id,
+                    rating.item_key,
+                    rating.title,
+                    rating.source_id,
+                    rating.category,
+                    float(rating.rating),
+                    rating.signal,
+                    rating.created_at.isoformat(),
+                ),
+            )
+
+    def list_ratings(self, briefing_id: str) -> list[Rating]:
+        from neuralnoise.briefing.preferences import Rating
+
+        with self.connect() as conn:
+            rows = list(
+                conn.execute(
+                    """
+                    SELECT item_key, title, source_id, category, rating, signal, created_at
+                    FROM ratings
+                    WHERE briefing_id = ?
+                    ORDER BY created_at ASC
+                    """,
+                    (briefing_id,),
+                )
+            )
+        return [
+            Rating(
+                item_key=str(row["item_key"]),
+                title=str(row["title"]),
+                source_id=str(row["source_id"]),
+                category=str(row["category"]) if row["category"] is not None else None,
+                rating=float(row["rating"]),
+                signal=str(row["signal"]),
+                created_at=datetime.fromisoformat(str(row["created_at"])),
+            )
+            for row in rows
+        ]
 
     def _apply_migrations(self, conn: sqlite3.Connection) -> None:
         for table, migrations in MIGRATIONS.items():

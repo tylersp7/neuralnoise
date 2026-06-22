@@ -32,6 +32,7 @@ from neuralnoise.briefing.models import (
     BriefingSource,
     TranscriptionProvider,
 )
+from neuralnoise.briefing.preferences import PreferenceProfile, apply_preferences
 from neuralnoise.briefing.safety import clean_untrusted_text
 
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
@@ -89,14 +90,18 @@ class MediaTranscriptJob:
         return asdict(self)
 
 
-def ingest_sources(config: BriefingConfig) -> list[BriefingItem]:
-    items, _report = ingest_sources_with_report(config)
+def ingest_sources(
+    config: BriefingConfig,
+    profile: "PreferenceProfile | None" = None,
+) -> list[BriefingItem]:
+    items, _report = ingest_sources_with_report(config, profile=profile)
     return items
 
 
 def ingest_sources_with_report(
     config: BriefingConfig,
     continue_on_error: bool = False,
+    profile: "PreferenceProfile | None" = None,
 ) -> tuple[list[BriefingItem], IngestReport]:
     start = perf_counter()
     items: list[BriefingItem] = []
@@ -113,7 +118,7 @@ def ingest_sources_with_report(
             raise RuntimeError(f"{source.id}: {report.error}")
         items.extend(source_items)
 
-    scored = dedupe_items(score_items(items, config))
+    scored = dedupe_items(score_items(items, config, profile))
     report = IngestReport(
         generated_at=datetime.now(timezone.utc).isoformat(),
         total_duration_seconds=perf_counter() - start,
@@ -203,6 +208,7 @@ def _ingest_source_internal(
 def score_items(
     items: list[BriefingItem],
     config: BriefingConfig,
+    profile: "PreferenceProfile | None" = None,
 ) -> list[BriefingItem]:
     include_terms = [term.lower() for term in config.interests.include]
     exclude_terms = [term.lower() for term in config.interests.exclude]
@@ -213,6 +219,7 @@ def score_items(
         source = source_map.get(item.source_id)
         score = source.weight if source else 1.0
         reasons = [f"source weight {score:.2f}", *item.score_reasons]
+        breakdown: dict[str, float] = dict(item.score_breakdown)
         haystack = f"{item.title}\n{item.content}".lower()
         item_category = item.category or (source.category if source else None)
 
@@ -281,11 +288,19 @@ def score_items(
             score += 0.25
             reasons.append("digest mode rewards timely items")
 
+        if profile is not None and profile.rating_count > 0:
+            probe = item.model_copy(update={"category": item_category})
+            delta, pref_breakdown, pref_reasons = apply_preferences(probe, profile)
+            score += delta
+            reasons.extend(pref_reasons)
+            breakdown.update(pref_breakdown)
+
         scored.append(
             item.model_copy(
                 update={
                     "score": score,
                     "score_reasons": reasons,
+                    "score_breakdown": breakdown,
                     "category": item_category,
                 }
             )
