@@ -64,6 +64,14 @@ local = [
 streamlit = [
     "streamlit>=1.39.0",
 ]
+# Read-only Google connectors for the briefing layer (gmail, google_calendar,
+# google_tasks sources + `nn brief google-oauth-setup`). Imported lazily, so the
+# rest of the CLI works without them. Install with: uv sync --extra google
+google = [
+    "google-api-python-client>=2.100.0",
+    "google-auth>=2.23.0",
+    "google-auth-oauthlib>=1.2.0",
+]
 
 [build-system]
 requires = ["hatchling"]

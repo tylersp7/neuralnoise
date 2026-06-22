@@ -162,6 +162,13 @@ uv run --no-sync --no-dev nn brief email-test --source-id personal-email --store
 
 ## Enable Gmail OAuth
 
+The Gmail, Google Calendar, and Google Tasks connectors require the optional `google`
+dependency group (the libraries are imported lazily, so the rest of the CLI works without them):
+
+```bash
+uv sync --extra google
+```
+
 If you prefer Gmail API read-only access over IMAP, enable the `gmail-inbox` source in `briefing.toml`.
 
 Place your Google desktop OAuth client JSON at the configured `oauth_client_secret_path`, then run:
