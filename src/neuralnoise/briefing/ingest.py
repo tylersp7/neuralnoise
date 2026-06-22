@@ -192,6 +192,10 @@ def _ingest_source_internal(
         return _ingest_google_news(source), ["google news rss"], False
     if source.type == "github_releases":
         return _ingest_github_releases(source), ["github releases atom"], False
+    if source.type == "reddit":
+        return _ingest_reddit(source), ["reddit json"], False
+    if source.type == "hackernews":
+        return _ingest_hackernews(source), ["hacker news algolia"], False
     if source.type == "website":
         return _ingest_website(source, config.cache_dir)
     if source.type == "imap":
@@ -694,6 +698,122 @@ def _ingest_github_releases(source: BriefingSource) -> list[BriefingItem]:
     return _ingest_rss(proxy_source)
 
 
+_NO_REPLY_KEYWORDS = ("noreply", "donotreply", "mailerdaemon", "postmaster")
+
+
+def is_no_reply_sender(address: str) -> bool:
+    """True for automated senders (no-reply, do-not-reply, mailer-daemon, ...).
+
+    Pattern reimplemented from aomail's bulk-sender filter (their code is AGPL;
+    this is written fresh).
+    """
+    if not address or "@" not in address:
+        return False
+    local = address.split("@", 1)[0].lower()
+    normalized = re.sub(r"[._-]", "", local)
+    return any(keyword in normalized for keyword in _NO_REPLY_KEYWORDS)
+
+
+def reddit_listing_to_items(source: BriefingSource, payload: dict) -> list[BriefingItem]:
+    """Parse a Reddit listing JSON payload into briefing items (pure)."""
+    children = payload.get("data", {}).get("children", [])
+    items: list[BriefingItem] = []
+    for child in children:
+        data = child.get("data", {})
+        if data.get("stickied"):
+            continue
+        title = data.get("title") or "Untitled"
+        permalink = data.get("permalink")
+        url = f"https://www.reddit.com{permalink}" if permalink else data.get("url")
+        created = data.get("created_utc")
+        published = (
+            datetime.fromtimestamp(created, tz=timezone.utc) if created else None
+        )
+        meta = (
+            f"r/{data.get('subreddit', '')} | {data.get('score', 0)} points "
+            f"| {data.get('num_comments', 0)} comments"
+        )
+        body = "\n\n".join(part for part in (meta, data.get("selftext") or "") if part)
+        items.append(
+            BriefingItem(
+                id=_stable_id(source.id, str(data.get("id") or permalink or title)),
+                source_id=source.id,
+                source_label=source.label,
+                title=clean_untrusted_text(title, max_chars=300),
+                url=url,
+                content=clean_untrusted_text(body),
+                published_at=published,
+                category=source.category or "news",
+            )
+        )
+    return items
+
+
+def _ingest_reddit(source: BriefingSource) -> list[BriefingItem]:
+    target = source.url or ""
+    if target.startswith("http://") or target.startswith("https://"):
+        url = target
+    else:
+        subreddit = target or "popular"
+        url = (
+            f"https://www.reddit.com/r/{subreddit}/{source.sort}.json"
+            f"?limit={source.max_messages}"
+        )
+    response = requests.get(
+        url, timeout=20, headers={"User-Agent": "neuralnoise-briefing/1.0"}
+    )
+    response.raise_for_status()
+    return reddit_listing_to_items(source, response.json())
+
+
+def hn_search_to_items(source: BriefingSource, payload: dict) -> list[BriefingItem]:
+    """Parse a Hacker News Algolia search payload into briefing items (pure)."""
+    items: list[BriefingItem] = []
+    for hit in payload.get("hits", []):
+        title = hit.get("title") or hit.get("story_title") or "Untitled"
+        object_id = hit.get("objectID")
+        discussion = (
+            f"https://news.ycombinator.com/item?id={object_id}" if object_id else None
+        )
+        url = hit.get("url") or discussion
+        created = hit.get("created_at_i")
+        published = (
+            datetime.fromtimestamp(created, tz=timezone.utc) if created else None
+        )
+        meta_parts = [
+            f"{hit.get('points', 0)} points | {hit.get('num_comments', 0)} comments"
+        ]
+        if discussion:
+            meta_parts.append(f"HN discussion: {discussion}")
+        body = "\n\n".join(
+            part for part in (" | ".join(meta_parts), hit.get("story_text") or "") if part
+        )
+        items.append(
+            BriefingItem(
+                id=_stable_id(source.id, str(object_id or title)),
+                source_id=source.id,
+                source_label=source.label,
+                title=clean_untrusted_text(title, max_chars=300),
+                url=url,
+                content=clean_untrusted_text(body),
+                published_at=published,
+                category=source.category or "news",
+            )
+        )
+    return items
+
+
+def _ingest_hackernews(source: BriefingSource) -> list[BriefingItem]:
+    tag = source.query or "front_page"
+    url = (
+        f"https://hn.algolia.com/api/v1/search?tags={tag}"
+        f"&hitsPerPage={source.max_messages}"
+    )
+    response = requests.get(url, timeout=20)
+    response.raise_for_status()
+    return hn_search_to_items(source, response.json())
+
+
 def _ingest_website(
     source: BriefingSource,
     cache_dir: Path,
@@ -748,6 +868,8 @@ def email_message_to_item(source: BriefingSource, message: Message) -> BriefingI
     if source.from_allowlist and not _matches_any(sender, source.from_allowlist):
         return None
     if source.from_blocklist and _matches_any(sender, source.from_blocklist):
+        return None
+    if source.skip_no_reply and is_no_reply_sender(sender):
         return None
 
     subject = _decode_header(str(message.get("Subject", "No subject")))

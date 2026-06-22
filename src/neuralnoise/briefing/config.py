@@ -137,6 +137,27 @@ weight = 0.8
 enabled = false
 
 [[sources]]
+id = "reddit-localllama"
+type = "reddit"
+label = "r/LocalLLaMA"
+url = "LocalLLaMA"
+sort = "hot"
+category = "news"
+max_messages = 15
+weight = 0.8
+enabled = false
+
+[[sources]]
+id = "hacker-news-front"
+type = "hackernews"
+label = "Hacker News front page"
+query = "front_page"
+category = "news"
+max_messages = 20
+weight = 0.8
+enabled = false
+
+[[sources]]
 id = "personal-email"
 type = "imap"
 label = "Personal email"

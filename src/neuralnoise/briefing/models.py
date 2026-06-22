@@ -21,6 +21,8 @@ SourceType = Literal[
     "gmail",
     "google_calendar",
     "google_tasks",
+    "reddit",
+    "hackernews",
 ]
 BriefingTemplate = Literal[
     "digest",
@@ -62,6 +64,8 @@ class BriefingSource(BaseModel):
     hide_terms: list[str] = Field(default_factory=list)
     recency_hours: int | None = Field(default=None, ge=1, le=24 * 30)
     email_summary_mode: EmailSummaryMode = "full"
+    skip_no_reply: bool = False
+    sort: str = "hot"
     weight: float = 1.0
     enabled: bool = True
 

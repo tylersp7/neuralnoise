@@ -117,6 +117,7 @@ def _render_synthesis_prompt(question: str, hits: list[ContextHit]) -> str:
     lines = [
         "Answer the question using only the provided context.",
         "Be concise and grounded.",
+        "Do not repeat sentences and avoid generic filler or industry commentary.",
         "Cite claims inline using the provided citation labels.",
         "If the context is insufficient, say so plainly.",
         "",
