@@ -919,6 +919,8 @@ def gmail_message_to_item(
         return None
     if source.from_blocklist and _matches_any(sender, source.from_blocklist):
         return None
+    if source.skip_no_reply and is_no_reply_sender(sender):
+        return None
 
     subject = _decode_header(headers.get("subject", "(no subject)"))
     snippet = str(message.get("snippet", "") or "").strip()

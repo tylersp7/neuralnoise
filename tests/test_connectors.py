@@ -12,6 +12,7 @@ from email.message import EmailMessage
 
 from neuralnoise.briefing.ingest import (
     email_message_to_item,
+    gmail_message_to_item,
     hn_search_to_items,
     is_no_reply_sender,
     reddit_listing_to_items,
@@ -143,6 +144,44 @@ def test_email_keeps_real_sender_even_when_skip_enabled():
     source = _source(type="imap", skip_no_reply=True)
     item = email_message_to_item(source, _email("Tyler <tyler@example.com>"))
     assert item is not None
+
+
+# --- Gmail metadata-only parsing + no-reply -------------------------------
+
+def _gmail_message(sender: str) -> dict:
+    return {
+        "id": "m1",
+        "snippet": "Your weekly digest is ready to read.",
+        "labelIds": ["INBOX", "IMPORTANT"],
+        "internalDate": "1781000000000",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": sender},
+                {"name": "Subject", "value": "Weekly digest"},
+                {"name": "Date", "value": "Tue, 22 Jun 2026 10:00:00 +0000"},
+            ]
+        },
+    }
+
+
+def test_gmail_builds_item_from_metadata_only():
+    # No message body anywhere in the payload — item must come from headers +
+    # snippet, confirming the metadata-only fetch is sufficient.
+    item = gmail_message_to_item(_source(type="gmail"), _gmail_message("Tyler <tyler@example.com>"))
+    assert item is not None
+    assert item.title == "Weekly digest"
+    assert "weekly digest is ready" in item.content.lower()
+    assert item.published_at is not None
+
+
+def test_gmail_skips_no_reply_when_enabled():
+    src = _source(type="gmail", skip_no_reply=True)
+    assert gmail_message_to_item(src, _gmail_message("noreply@example.com")) is None
+
+
+def test_gmail_keeps_no_reply_when_disabled():
+    src = _source(type="gmail", skip_no_reply=False)
+    assert gmail_message_to_item(src, _gmail_message("noreply@example.com")) is not None
 
 
 # --- anti-padding synthesis directive -------------------------------------
