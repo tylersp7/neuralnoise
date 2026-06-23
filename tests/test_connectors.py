@@ -10,15 +10,20 @@ from __future__ import annotations
 
 from email.message import EmailMessage
 
+import re
+
 from neuralnoise.briefing.ingest import (
+    _build_imap_search_criteria,
+    _cap_items_per_sender,
+    _imap_from_or,
     email_message_to_item,
     gmail_message_to_item,
     hn_search_to_items,
     is_no_reply_sender,
     reddit_listing_to_items,
 )
-from neuralnoise.briefing.models import BriefingSource
-from neuralnoise.briefing.query import ContextHit, _render_synthesis_prompt
+from neuralnoise.briefing.models import BriefingItem, BriefingSource
+from neuralnoise.briefing.query import _render_synthesis_prompt
 
 
 REDDIT_PAYLOAD = {
@@ -144,6 +149,70 @@ def test_email_keeps_real_sender_even_when_skip_enabled():
     source = _source(type="imap", skip_no_reply=True)
     item = email_message_to_item(source, _email("Tyler <tyler@example.com>"))
     assert item is not None
+
+
+# --- IMAP search window + per-sender cap ----------------------------------
+
+def test_imap_search_criteria_uses_literal_search_by_default():
+    source = _source(type="imap", search="UNSEEN")
+    assert _build_imap_search_criteria(source) == ["UNSEEN"]
+
+
+def test_imap_search_criteria_since_window_overrides_search():
+    source = _source(type="imap", search="UNSEEN", search_since_days=2)
+    criteria = _build_imap_search_criteria(source)
+    assert criteria[0] == "SINCE"
+    assert re.fullmatch(r"\d{2}-[A-Za-z]{3}-\d{4}", criteria[1])  # DD-Mon-YYYY
+    assert "UNSEEN" not in criteria  # window mode ignores the literal search
+
+
+def test_imap_search_criteria_pushes_allowlist_into_from_or():
+    source = _source(
+        type="imap", search_since_days=2, from_allowlist=["a.com", "b.com"]
+    )
+    criteria = _build_imap_search_criteria(source)
+    # SINCE <date> AND (FROM a.com OR FROM b.com)
+    assert criteria[:2][0] == "SINCE"
+    assert criteria[2:] == ["OR", "FROM", "a.com", "FROM", "b.com"]
+
+
+def test_imap_from_or_nests_right_for_three_senders():
+    assert _imap_from_or(["a", "b", "c"]) == [
+        "OR", "FROM", "a", "OR", "FROM", "b", "FROM", "c",
+    ]
+    assert _imap_from_or(["solo"]) == ["FROM", "solo"]
+
+
+def _mail_item(domain: str, n: int) -> BriefingItem:
+    return BriefingItem(
+        id=f"{domain}-{n}",
+        source_id="personal-email",
+        source_label="Personal email",
+        title=f"{domain} #{n}",
+        url=f"mailto:hello@{domain}",
+        content="body",
+    )
+
+
+def test_cap_items_per_sender_limits_each_domain():
+    items = [
+        _mail_item("medium.com", 1),
+        _mail_item("medium.com", 2),
+        _mail_item("medium.com", 3),
+        _mail_item("venturebeat.com", 1),
+        _mail_item("venturebeat.com", 2),
+    ]
+    capped = _cap_items_per_sender(items, max_per_sender=2)
+    domains = [i.url.split("@")[-1] for i in capped]
+    assert domains.count("medium.com") == 2  # 3 → capped to 2
+    assert domains.count("venturebeat.com") == 2
+    # order preserved, earliest kept
+    assert capped[0].id == "medium.com-1"
+
+
+def test_cap_items_per_sender_noop_when_unset():
+    items = [_mail_item("medium.com", n) for n in range(4)]
+    assert _cap_items_per_sender(items, None) == items
 
 
 # --- Gmail metadata-only parsing + no-reply -------------------------------

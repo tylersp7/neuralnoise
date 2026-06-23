@@ -552,7 +552,7 @@ def _ingest_imap(source: BriefingSource) -> list[BriefingItem]:
     with imaplib.IMAP4_SSL(source.host, source.port) as mailbox:
         mailbox.login(username, password)
         mailbox.select(source.mailbox, readonly=True)
-        status, search_data = mailbox.search(None, *source.search.split())
+        status, search_data = mailbox.search(None, *_build_imap_search_criteria(source))
         if status != "OK" or not search_data:
             return []
 
@@ -568,7 +568,62 @@ def _ingest_imap(source: BriefingSource) -> list[BriefingItem]:
                 message = BytesParser(policy=policy.default).parsebytes(response_part[1])
                 if item := email_message_to_item(source, message):
                     items.append(item)
+        return _cap_items_per_sender(items, source.max_per_sender)
+
+
+def _build_imap_search_criteria(source: BriefingSource) -> list[str]:
+    """IMAP search criteria for an email source.
+
+    With ``search_since_days`` set, fetch a rolling recent window (read OR
+    unread) instead of the literal ``search`` (e.g. ``UNSEEN``). When a
+    ``from_allowlist`` is set, push it into the search as an OR-chain of ``FROM``
+    clauses so the server returns only allowlisted senders — otherwise the
+    ``[-max_messages:]`` slice could be starved by unrelated mail.
+    """
+    if source.search_since_days is not None:
+        since = (
+            datetime.now(timezone.utc) - timedelta(days=source.search_since_days)
+        ).strftime("%d-%b-%Y")
+        criteria = ["SINCE", since]
+    else:
+        criteria = source.search.split()
+    if source.from_allowlist:
+        criteria += _imap_from_or(source.from_allowlist)
+    return criteria
+
+
+def _imap_from_or(senders: list[str]) -> list[str]:
+    """Build an IMAP OR-chain matching any of ``senders`` in the From header.
+
+    IMAP ``OR`` is binary, so N terms nest right: ``OR a OR b c``.
+    """
+    clauses = [["FROM", sender] for sender in senders]
+    tokens = list(clauses[-1])
+    for clause in reversed(clauses[:-1]):
+        tokens = ["OR", *clause, *tokens]
+    return tokens
+
+
+def _cap_items_per_sender(
+    items: list[BriefingItem], max_per_sender: int | None
+) -> list[BriefingItem]:
+    """Keep at most ``max_per_sender`` items per sender domain (order preserved).
+
+    Stops one high-volume newsletter (e.g. Medium) from crowding out the others
+    once it's allowlisted.
+    """
+    if max_per_sender is None:
         return items
+    counts: dict[str, int] = {}
+    capped: list[BriefingItem] = []
+    for item in items:
+        addr = item.url or ""
+        domain = addr.split("@")[-1].lower() if "@" in addr else addr.lower()
+        if counts.get(domain, 0) >= max_per_sender:
+            continue
+        counts[domain] = counts.get(domain, 0) + 1
+        capped.append(item)
+    return capped
 
 
 def _ingest_gmail(source: BriefingSource, *, service: object | None = None) -> list[BriefingItem]:

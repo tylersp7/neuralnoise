@@ -65,6 +65,8 @@ class BriefingSource(BaseModel):
     recency_hours: int | None = Field(default=None, ge=1, le=24 * 30)
     email_summary_mode: EmailSummaryMode = "full"
     skip_no_reply: bool = False
+    search_since_days: int | None = Field(default=None, ge=1, le=30)
+    max_per_sender: int | None = Field(default=None, ge=1, le=50)
     sort: str = "hot"
     weight: float = 1.0
     enabled: bool = True
