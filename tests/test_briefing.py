@@ -1605,6 +1605,67 @@ output_dir = "{tmp_path / "output"}"
     assert "Rendered script cites notes but no source items." in appendix_text
 
 
+def _quota_news(n: int, source_id: str, score: float) -> BriefingItem:
+    return BriefingItem(
+        id=f"n{n}", source_id=source_id, source_label=source_id,
+        title=f"News {n}", url=f"https://ex.com/{n}", content="x",
+        category="news", score=score,
+    )
+
+
+def _quota_email(n: int, domain: str, score: float) -> BriefingItem:
+    return BriefingItem(
+        id=f"e{n}", source_id="personal-email", source_label="Personal email",
+        title=f"Email {n}", url=f"mailto:a@{domain}", content="x", score=score,
+    )
+
+
+def test_digest_quota_caps_news_and_guarantees_email():
+    from neuralnoise.briefing.blueprints import item_kind
+    from neuralnoise.briefing.models import BriefingConfig
+
+    config = BriefingConfig(id="daily", news_quota=5, email_quota=5, max_items=14)
+    sources = ["google-ai-news", "hacker-news", "openai-releases"]
+    items = [_quota_news(i, sources[i % 3], score=10 - i) for i in range(7)]
+    items += [_quota_email(i, f"d{i}.com", score=3 - i * 0.1) for i in range(6)]
+    items.append(
+        BriefingItem(id="m", source_id="manual", source_label="Manual",
+                     title="Manual", url="", content="x", category="manual", score=1)
+    )
+
+    plan = build_episode_plan(config, items)
+    kinds = [item_kind(i) for i in plan.items]
+    assert kinds.count("news") == 5  # capped at quota despite 7 available
+    assert kinds.count("email") == 5  # guaranteed despite low scores
+    news_sources = {i.source_id for i in plan.items if item_kind(i) == "news"}
+    assert news_sources == {"google-ai-news", "hacker-news", "openai-releases"}  # all feeds
+    assert "m" in {i.id for i in plan.items}  # other-kind item filled a remaining slot
+
+
+def test_digest_quota_takes_what_exists_when_pool_thin():
+    from neuralnoise.briefing.blueprints import item_kind
+    from neuralnoise.briefing.models import BriefingConfig
+
+    config = BriefingConfig(id="daily", news_quota=5, email_quota=5, max_items=14)
+    items = [_quota_news(i, "google-ai-news", 10 - i) for i in range(5)]
+    items += [_quota_email(i, f"d{i}.com", 3 - i) for i in range(2)]  # only 2 emails
+
+    plan = build_episode_plan(config, items)
+    kinds = [item_kind(i) for i in plan.items]
+    assert kinds.count("email") == 2  # fewer than quota -> took what exists
+    assert kinds.count("news") == 5
+
+
+def test_detailed_level_adds_depth_directive():
+    from neuralnoise.briefing.models import BriefingConfig
+
+    items = [_quota_news(0, "google-ai-news", 5)]
+    brief = build_episode_plan(BriefingConfig(id="d", detail_level="brief"), items)
+    deep = build_episode_plan(BriefingConfig(id="d", detail_level="detailed"), items)
+    assert "in depth" not in brief.content_markdown
+    assert "in depth" in deep.content_markdown
+
+
 def _episode_with_two_items(tmp_path: Path):
     config_path = tmp_path / "briefing.toml"
     config_path.write_text(

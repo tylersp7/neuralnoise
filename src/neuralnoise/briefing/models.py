@@ -33,6 +33,7 @@ BriefingTemplate = Literal[
 ]
 RenderProfile = Literal["balanced", "fast", "hq"]
 TranscriptionProvider = Literal["auto", "openai", "local"]
+DetailLevel = Literal["brief", "detailed"]
 EmailSummaryMode = Literal["full", "key-points", "action-items", "sender-digest"]
 RenderBackend = Literal["neuralnoise", "edge"]
 
@@ -95,6 +96,9 @@ class BriefingConfig(BaseModel):
     timezone: str = "America/Denver"
     template: BriefingTemplate = "digest"
     max_items: int = Field(default=12, ge=1, le=50)
+    news_quota: int = Field(default=0, ge=0, le=20)
+    email_quota: int = Field(default=0, ge=0, le=20)
+    detail_level: DetailLevel = "brief"
     max_notes: int = Field(default=5, ge=0, le=20)
     stale_after_hours: int = Field(default=72, ge=1, le=24 * 30)
     news_recency_hours: int = Field(default=72, ge=1, le=24 * 30)
