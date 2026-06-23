@@ -158,10 +158,11 @@ def _build_script_prompt(content_markdown: str, detailed: bool) -> str:
     directive baked into the briefing material, capping output length.
     """
     length_guidance = (
-        "Produce a thorough, long-form dialogue: give each news story and email its "
-        "own multi-sentence treatment with concrete specifics (names, numbers, "
-        "dates) and why it matters — do not be terse or compress items into "
-        "one-liners."
+        "Produce a thorough, long-form dialogue that covers EVERY item in the "
+        "material below — every news story AND every email — each as its own "
+        "multi-sentence segment with concrete specifics (names, numbers, dates) "
+        "and why it matters. Do not skip any item; in particular do not drop the "
+        "email items, and do not compress items into one-liners."
         if detailed
         else "Keep it concise and conversational."
     )

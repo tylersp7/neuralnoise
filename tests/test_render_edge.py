@@ -29,6 +29,9 @@ def test_script_prompt_length_guidance_follows_detail_level():
     # previously capped output
     assert "long-form" in deep
     assert "concise" not in deep
+    # detailed must force coverage of every item (esp. emails), not just depth
+    assert "EVERY item" in deep
+    assert "email" in deep.lower()
     # brief keeps the terse guidance
     assert "concise" in brief
     # both still embed the briefing material
