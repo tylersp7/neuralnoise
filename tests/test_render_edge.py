@@ -15,10 +15,24 @@ from neuralnoise.briefing.models import BriefingConfig
 from neuralnoise.briefing.render_backend import (
     EdgeTTSRenderBackend,
     NeuralNoiseRenderBackend,
+    _build_script_prompt,
     build_render_backend,
 )
 
 DIALOGUE = "[HOST_A]: Welcome to the brief.\n[HOST_B]: Glad to be here."
+
+
+def test_script_prompt_length_guidance_follows_detail_level():
+    deep = _build_script_prompt("BODY-TEXT", detailed=True)
+    brief = _build_script_prompt("BODY-TEXT", detailed=False)
+    # detailed asks for length and must NOT carry the brevity instruction that
+    # previously capped output
+    assert "long-form" in deep
+    assert "concise" not in deep
+    # brief keeps the terse guidance
+    assert "concise" in brief
+    # both still embed the briefing material
+    assert "BODY-TEXT" in deep and "BODY-TEXT" in brief
 
 
 def _backend(**kw) -> EdgeTTSRenderBackend:

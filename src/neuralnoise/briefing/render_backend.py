@@ -143,16 +143,36 @@ class EdgeTTSRenderBackend:
 
         model = self.config.model_for("script", "gpt-4o-mini")
         client = OpenAI()
-        prompt = (
-            "Write a natural two-host audio dialogue from the briefing material below. "
-            "Mark every turn with `[HOST_A]:` or `[HOST_B]:` at the start of the line. "
-            "HOST_A is the analyst; HOST_B is the curious co-host. Ground every claim in "
-            "the cited material, keep it concise and conversational, and do not invent "
-            "specifics or read out raw URLs.\n\n"
-            f"{content_markdown}"
+        prompt = _build_script_prompt(
+            content_markdown, detailed=self.config.detail_level == "detailed"
         )
         response = client.responses.create(model=model, input=prompt)
         return response.output_text
+
+
+def _build_script_prompt(content_markdown: str, detailed: bool) -> str:
+    """Two-host dialogue prompt for the edge backend.
+
+    The length guidance must agree with the digest's `detail_level`: a hardcoded
+    "keep it concise" here previously overrode the "cover each item in depth"
+    directive baked into the briefing material, capping output length.
+    """
+    length_guidance = (
+        "Produce a thorough, long-form dialogue: give each news story and email its "
+        "own multi-sentence treatment with concrete specifics (names, numbers, "
+        "dates) and why it matters — do not be terse or compress items into "
+        "one-liners."
+        if detailed
+        else "Keep it concise and conversational."
+    )
+    return (
+        "Write a natural two-host audio dialogue from the briefing material below. "
+        "Mark every turn with `[HOST_A]:` or `[HOST_B]:` at the start of the line. "
+        "HOST_A is the analyst; HOST_B is the curious co-host. Ground every claim in "
+        f"the cited material. {length_guidance} Do not invent specifics or read out "
+        "raw URLs.\n\n"
+        f"{content_markdown}"
+    )
 
 
 def build_render_backend(config: BriefingConfig) -> RenderBackend:
