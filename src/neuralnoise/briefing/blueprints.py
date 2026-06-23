@@ -129,6 +129,59 @@ def coverage_gaps(
     return gaps
 
 
+_PERSONAL_KINDS = ("calendar", "tasks")
+
+
+def fuse_personal_context(
+    template: str,
+    selected: list[BriefingItem],
+    available: list[BriefingItem],
+    max_items: int,
+) -> list[BriefingItem]:
+    """Guarantee today's calendar/tasks appear in a digest/conversation episode.
+
+    Opt-in calendar/task fusion (Priority 2): for each personal kind that's
+    available but missing from the selection, include its top-scored item —
+    appending if under ``max_items``, otherwise displacing the lowest-scored
+    non-personal item. No-op for other templates or when already represented.
+    """
+    if template not in {"digest", "conversation"}:
+        return selected
+
+    result = list(selected)
+    chosen_ids = {item.id for item in result}
+    present_kinds = {item_kind(item) for item in result}
+
+    for kind in _PERSONAL_KINDS:
+        if kind in present_kinds:
+            continue
+        candidates = [
+            item
+            for item in available
+            if item_kind(item) == kind and item.id not in chosen_ids
+        ]
+        if not candidates:
+            continue
+        best = max(candidates, key=lambda item: item.score)
+
+        if len(result) < max_items:
+            result.append(best)
+        else:
+            displaceable = [
+                item for item in result if item_kind(item) not in _PERSONAL_KINDS
+            ]
+            if not displaceable:
+                continue
+            victim = min(displaceable, key=lambda item: item.score)
+            result = [item for item in result if item.id != victim.id]
+            result.append(best)
+
+        chosen_ids.add(best.id)
+        present_kinds.add(kind)
+
+    return result
+
+
 def item_kind(item: BriefingItem) -> str:
     category = (item.category or "").lower()
     source = item.source_id.lower()

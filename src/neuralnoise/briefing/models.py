@@ -100,6 +100,7 @@ class BriefingConfig(BaseModel):
     preference_learning_enabled: bool = False
     preference_half_life_days: float = Field(default=30.0, gt=0.0, le=365.0)
     min_ratings: int = Field(default=5, ge=1, le=1000)
+    ensure_personal_context: bool = False
     models: ModelRoles = Field(default_factory=ModelRoles)
     render_backend: RenderBackend = "neuralnoise"
     default_render_profile: RenderProfile = "balanced"

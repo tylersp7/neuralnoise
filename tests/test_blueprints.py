@@ -11,6 +11,7 @@ from neuralnoise.briefing.blueprints import (
     assign_items_to_sections,
     blueprint_steps,
     coverage_gaps,
+    fuse_personal_context,
     item_kind,
     mode_sections,
 )
@@ -103,6 +104,50 @@ def test_digest_selection_excludes_calendar_then_gap_is_flagged():
 
 
 # --- item_kind ------------------------------------------------------------
+
+def _scored(item_id: str, score: float, **kw) -> BriefingItem:
+    return _item(item_id, score=score, **kw)
+
+
+def test_fuse_appends_personal_context_when_under_capacity():
+    news = _scored("n", 10, source_id="news", category="news")
+    cal = _scored("c", 5, source_id="today-calendar", category="calendar")
+    task = _scored("t", 3, source_id="my-tasks", category="tasks")
+    fused = fuse_personal_context("digest", [news], [news, cal, task], max_items=3)
+    kinds = {item_kind(i) for i in fused}
+    assert "calendar" in kinds and "tasks" in kinds
+    assert len(fused) == 3
+
+
+def test_fuse_displaces_lowest_news_when_at_capacity():
+    news1 = _scored("n1", 10, source_id="news", category="news")
+    news2 = _scored("n2", 9, source_id="news2", category="news")
+    cal = _scored("c", 5, source_id="today-calendar", category="calendar")
+    fused = fuse_personal_context("digest", [news1, news2], [news1, news2, cal], max_items=2)
+    ids = {i.id for i in fused}
+    assert ids == {"n1", "c"}  # lowest news (n2) displaced for calendar
+
+
+def test_fuse_noop_when_calendar_already_present():
+    news = _scored("n", 10, source_id="news", category="news")
+    cal = _scored("c", 5, source_id="today-calendar", category="calendar")
+    fused = fuse_personal_context("digest", [news, cal], [news, cal], max_items=2)
+    assert {i.id for i in fused} == {"n", "c"}
+
+
+def test_fuse_noop_for_non_digest_templates():
+    news = _scored("n", 10, source_id="news", category="news")
+    cal = _scored("c", 5, source_id="today-calendar", category="calendar")
+    assert fuse_personal_context("deep-dive", [news], [news, cal], max_items=3) == [news]
+
+
+def test_ensure_personal_context_flag_forces_calendar_in_plan():
+    config = BriefingConfig(id="d", template="digest", max_items=1, ensure_personal_context=True)
+    news = _scored("n", 10, source_id="news", category="news")
+    cal = _scored("c", 1, source_id="today-calendar", category="calendar")
+    plan = build_episode_plan(config, [news, cal])
+    assert any(item_kind(i) == "calendar" for i in plan.items)
+
 
 def test_item_kind_classification():
     assert item_kind(_item("1", category="calendar")) == "calendar"

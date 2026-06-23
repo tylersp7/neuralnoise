@@ -9,6 +9,7 @@ from neuralnoise.briefing.blueprints import (
     assign_items_to_sections,
     blueprint_steps,
     conversation_host_framing,
+    fuse_personal_context,
     item_kind,
     kind_rank,
 )
@@ -35,6 +36,10 @@ def build_episode_plan(
     tz = ZoneInfo(config.timezone)
     local_now = now.astimezone(tz) if now else datetime.now(tz)
     selected_items = _select_items_for_template(config, items)
+    if config.ensure_personal_context:
+        selected_items = fuse_personal_context(
+            config.template, selected_items, items, config.max_items
+        )
     selected_notes = notes[: config.max_notes] if notes else []
     episode_name = f"{config.id}-briefing-{local_now:%Y-%m-%d}"
     title = f"{config.name} - {local_now:%B %-d, %Y}"
