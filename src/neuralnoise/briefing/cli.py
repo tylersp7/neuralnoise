@@ -319,6 +319,25 @@ def run(
         typer.echo("Rendered artifacts:")
         for label, path in artifacts.items():
             typer.echo(f"- {label}: {path}")
+        # Validate citations against the edge backend's plain-text script. Gate on
+        # *invalid* (hallucinated) labels, not coverage — a digest deliberately
+        # speaks only a subset of selected items, so missing_labels is expected.
+        validation = validate_rendered_script_citations(episode, episode_dir / "script.txt")
+        write_validation_report(validation, episode_dir / "render_validation.json")
+        write_citation_appendix(
+            episode, episode_dir / "citation_appendix.md", validation=validation
+        )
+        write_episode_html(episode, episode_dir / "summary.html", validation=validation)
+        if validation.invalid_labels:
+            typer.secho(
+                "Rendered script cites unknown labels: "
+                + ", ".join(f"[{label}]" for label in validation.invalid_labels),
+                fg=typer.colors.RED if citation_strict else typer.colors.YELLOW,
+            )
+            if citation_strict:
+                raise typer.Exit(1)
+        else:
+            typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
         typer.secho("Rendered briefing with edge-tts", fg=typer.colors.GREEN)
     elif render:
         studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))

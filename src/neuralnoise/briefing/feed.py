@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from email.utils import format_datetime
 from pathlib import Path
+import re
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
@@ -56,6 +57,24 @@ def publish_feed(config: BriefingConfig, store: BriefingStore, limit: int = 50) 
 
 
 def _summary(markdown: str, max_chars: int = 500) -> str:
+    # ``content_markdown`` is the LLM prompt (instructions + blueprint + source
+    # items), so the naive "first N chars" leaked that boilerplate into the feed
+    # description. Surface the actual source-item headlines instead.
+    titles: list[str] = []
+    in_items = False
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## Source Items"):
+            in_items = True
+            continue
+        if in_items and stripped.startswith("###"):
+            title = re.sub(r"^#+\s*\d+\.\s*", "", stripped)  # drop "### 12. "
+            title = re.sub(r"\s*\[[NS]\d+\]\s*$", "", title)  # drop trailing [S12]
+            if title:
+                titles.append(title)
+    if titles:
+        return ("In this briefing: " + "; ".join(titles))[:max_chars]
+    # Fallback (no parseable source items): strip HTML-ish lines, take the head.
     lines = [
         line.strip()
         for line in markdown.splitlines()

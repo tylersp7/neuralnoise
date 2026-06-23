@@ -14,6 +14,7 @@ class CitationValidationResult(BaseModel):
     present_labels: list[str] = Field(default_factory=list)
     missing_labels: list[str] = Field(default_factory=list)
     unused_labels: list[str] = Field(default_factory=list)
+    invalid_labels: list[str] = Field(default_factory=list)
     note_labels_used: list[str] = Field(default_factory=list)
     item_labels_used: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -36,11 +37,18 @@ def validate_rendered_script_citations(
             missing_labels=required_labels,
         )
 
-    script = json.loads(script_path.read_text(encoding="utf-8"))
-    segment_text = "\n".join(_iter_segment_content(script))
+    raw = script_path.read_text(encoding="utf-8")
+    if script_path.suffix == ".json":
+        segments = _iter_segment_content(json.loads(raw))
+    else:
+        # Plain-text script (the edge backend writes script.txt, one
+        # "[HOST_X]: ..." line per turn) — treat each non-empty line as a segment.
+        segments = [line.strip() for line in raw.splitlines() if line.strip()]
+    segment_text = "\n".join(segments)
     present_labels = sorted(set(re.findall(r"\[(N\d+|S\d+)\]", segment_text)))
     missing_labels = [label for label in required_labels if label not in present_labels]
     unused_labels = missing_labels[:]
+    invalid_labels = [label for label in present_labels if label not in required_labels]
     note_labels_used = [label for label in present_labels if label_kinds.get(label) == "note"]
     item_labels_used = [label for label in present_labels if label_kinds.get(label) == "item"]
     warnings = _coverage_warnings(required_labels, note_labels_used, item_labels_used)
@@ -50,10 +58,11 @@ def validate_rendered_script_citations(
         present_labels=present_labels,
         missing_labels=missing_labels,
         unused_labels=unused_labels,
+        invalid_labels=invalid_labels,
         note_labels_used=note_labels_used,
         item_labels_used=item_labels_used,
         warnings=warnings,
-        segment_count=len(list(_iter_segment_content(script))),
+        segment_count=len(segments),
     )
 
 
