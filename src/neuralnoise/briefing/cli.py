@@ -28,6 +28,8 @@ from neuralnoise.briefing.ingest import (
     _find_media_sidecar,
     _resolve_google_oauth_paths,
     _local_whisper_available,
+    _openai_whisper_available,
+    _whisper_cpp_present_without_model,
     ingest_source,
     ingest_sources_with_report,
     score_items,
@@ -521,6 +523,7 @@ def doctor(
     )
 
     missing_envs: list[str] = []
+    whisper_cpp_model_missing = False
     for source in config.sources:
         if not source.enabled:
             continue
@@ -545,20 +548,41 @@ def doctor(
                 and not os.getenv("OPENAI_API_KEY")
             ):
                 missing_envs.extend(["whisper", "OPENAI_API_KEY"])
+            if (
+                config.media_transcription_provider in {"local", "auto"}
+                and not _openai_whisper_available()
+                and _whisper_cpp_present_without_model()
+            ):
+                whisper_cpp_model_missing = True
     lines.append(
         "- Credentials: "
         + ("missing " + ", ".join(sorted(set(missing_envs))) if missing_envs else "ok")
     )
+    if whisper_cpp_model_missing:
+        lines.append(
+            "  ↳ whisper.cpp (whisper-cli) is installed but WHISPER_CPP_MODEL is unset or "
+            "missing — download a ggml .bin and set WHISPER_CPP_MODEL, or install openai-whisper."
+        )
 
-    studio_config_issues = validate_studio_config_path(studio_config)
-    if studio_config.exists():
-        studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
-        backend = build_render_backend(config)
-        studio_missing_envs = backend.validate(studio)
+    backend = build_render_backend(config)
+    if config.render_backend == "edge":
+        # edge-tts is keyless and ignores the studio config; only the
+        # dialogue-script step needs OPENAI_API_KEY.
+        studio_config_issues = []
+        studio_missing_envs = backend.validate()
         if studio_missing_envs:
             studio_config_issues.append(
                 "missing render credentials: " + ", ".join(sorted(set(studio_missing_envs)))
             )
+    else:
+        studio_config_issues = validate_studio_config_path(studio_config)
+        if studio_config.exists():
+            studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
+            studio_missing_envs = backend.validate(studio)
+            if studio_missing_envs:
+                studio_config_issues.append(
+                    "missing render credentials: " + ", ".join(sorted(set(studio_missing_envs)))
+                )
     lines.append(
         "- Render preflight: "
         + ("ok" if not studio_config_issues else "; ".join(studio_config_issues))

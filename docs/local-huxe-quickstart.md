@@ -87,9 +87,14 @@ Enable the example `voice-memo` source in `briefing.toml`.
 If a matching sidecar transcript such as `voice-memo.srt`, `voice-memo.vtt`, or `voice-memo.txt` exists, `nn brief` will use that first. Otherwise it will extract audio with `ffmpeg` and transcribe it through the configured provider path.
 Set `briefing.media_transcription_provider` to control fallback behavior:
 
-- `auto` prefers a local `whisper` CLI install and falls back to OpenAI when `OPENAI_API_KEY` is available
-- `local` requires the `whisper` CLI
+- `auto` prefers a local whisper install and falls back to OpenAI when `OPENAI_API_KEY` is available
+- `local` requires a local whisper backend
 - `openai` requires `OPENAI_API_KEY`
+
+The local backend is one of two whisper CLIs, preferred in this order:
+
+1. **openai-whisper** (recommended) — `pipx install openai-whisper` (or `pip install openai-whisper`). Provides the `whisper` command and **auto-downloads** its model weights (~1.5 GB for the default `turbo`) to `~/.cache/whisper` on first run. Needs `ffmpeg` on PATH.
+2. **whisper.cpp** (`brew install whisper-cpp`) — provides `whisper-cli`. It does **not** download a model, so set `WHISPER_CPP_MODEL` to a GGML `.bin` you've downloaded (from <https://huggingface.co/ggerganov/whisper.cpp/tree/main>); otherwise it is ignored and `doctor` will tell you so. Also needs `ffmpeg`.
 
 For non-sidecar media, transcript jobs are now resumable. The workflow persists extracted audio, transcript output, and job state under `.neuralnoise/cache/media_jobs/`, so a failed or interrupted transcription can retry from the cached job artifacts instead of reprocessing the source media from scratch.
 

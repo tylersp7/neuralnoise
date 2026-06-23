@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import json
 from pathlib import Path
+import subprocess
 import sys
 import types
 
@@ -849,6 +850,110 @@ def test_resolve_transcription_provider(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     assert _resolve_transcription_provider("auto") == "openai"
     assert _resolve_transcription_provider("openai") == "openai"
+
+
+def _set_whisper_which(monkeypatch, present: set[str]):
+    monkeypatch.setattr(
+        "neuralnoise.briefing.ingest.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in present else None,
+    )
+
+
+def test_local_whisper_available_truth_table(monkeypatch, tmp_path: Path):
+    from neuralnoise.briefing import ingest
+
+    model = tmp_path / "ggml-base.bin"
+    model.write_bytes(b"x")
+
+    # openai-whisper present -> available, model irrelevant (it auto-downloads)
+    _set_whisper_which(monkeypatch, {"whisper"})
+    monkeypatch.delenv("WHISPER_CPP_MODEL", raising=False)
+    assert ingest._local_whisper_available() is True
+
+    # only whisper-cli + a real model -> available
+    _set_whisper_which(monkeypatch, {"whisper-cli"})
+    monkeypatch.setenv("WHISPER_CPP_MODEL", str(model))
+    assert ingest._local_whisper_available() is True
+    assert ingest._whisper_cpp_present_without_model() is False
+
+    # only whisper-cli, no model env -> NOT available (this is the brew case)
+    monkeypatch.delenv("WHISPER_CPP_MODEL", raising=False)
+    assert ingest._local_whisper_available() is False
+    assert ingest._whisper_cpp_present_without_model() is True
+
+    # whisper-cli + model env set but file missing -> NOT available
+    monkeypatch.setenv("WHISPER_CPP_MODEL", str(tmp_path / "absent.bin"))
+    assert ingest._local_whisper_available() is False
+    assert ingest._whisper_cpp_present_without_model() is True
+
+    # neither backend -> not available
+    _set_whisper_which(monkeypatch, set())
+    monkeypatch.delenv("WHISPER_CPP_MODEL", raising=False)
+    assert ingest._local_whisper_available() is False
+
+
+def test_transcribe_media_local_uses_whisper_cpp_when_only_cli(monkeypatch, tmp_path: Path):
+    from neuralnoise.briefing import ingest
+
+    model = tmp_path / "ggml-base.bin"
+    model.write_bytes(b"x")
+    _set_whisper_which(monkeypatch, {"whisper-cli", "ffmpeg"})
+    monkeypatch.setenv("WHISPER_CPP_MODEL", str(model))
+
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake mp3")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "ffmpeg":
+            Path(cmd[-1]).write_bytes(b"fake wav")  # transcoded 16k mono wav
+        elif cmd[0] == "whisper-cli":
+            of = cmd[cmd.index("-of") + 1]
+            Path(of + ".txt").write_text("cpp transcript", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("neuralnoise.briefing.ingest.subprocess.run", fake_run)
+
+    transcript_path = tmp_path / "out" / "transcript.txt"
+    text = ingest._transcribe_media_local(audio, transcript_path=transcript_path)
+
+    assert text == "cpp transcript"
+    assert transcript_path.read_text(encoding="utf-8") == "cpp transcript"
+    # ffmpeg transcoded to 16 kHz mono
+    ffmpeg_cmd = next(c for c in calls if c[0] == "ffmpeg")
+    assert "16000" in ffmpeg_cmd and "-ac" in ffmpeg_cmd
+    # whisper-cli ran with the resolved model + txt output
+    cpp_cmd = next(c for c in calls if c[0] == "whisper-cli")
+    assert "-m" in cpp_cmd and str(model) in cpp_cmd and "-otxt" in cpp_cmd
+    # temp wav + generated txt cleaned up
+    assert not (tmp_path / "audio.whispercpp.wav").exists()
+    assert not (tmp_path / "audio.whispercpp.txt").exists()
+
+
+def test_transcribe_media_local_prefers_openai_whisper(monkeypatch, tmp_path: Path):
+    from neuralnoise.briefing import ingest
+
+    model = tmp_path / "ggml-base.bin"
+    model.write_bytes(b"x")
+    _set_whisper_which(monkeypatch, {"whisper", "whisper-cli", "ffmpeg"})
+    monkeypatch.setenv("WHISPER_CPP_MODEL", str(model))
+
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake mp3")
+    used: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        used.append(cmd[0])
+        if cmd[0] == "whisper":
+            (audio.parent / f"{audio.stem}.txt").write_text("openai transcript", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("neuralnoise.briefing.ingest.subprocess.run", fake_run)
+
+    text = ingest._transcribe_media_local(audio)
+    assert text == "openai transcript"
+    assert "whisper" in used and "whisper-cli" not in used
 
 
 def test_template_changes_prompt_shape(tmp_path: Path):
@@ -2073,6 +2178,79 @@ enabled = false
     assert "- Ingest check: 1 ok in " in result.stdout
 
 
+def test_briefing_doctor_edge_backend_does_not_crash(monkeypatch, tmp_path: Path):
+    # Regression: with render_backend="edge" and a studio config file present,
+    # doctor used to call EdgeTTSRenderBackend.validate(studio) — but that
+    # backend's validate() takes no args, raising a TypeError. doctor must
+    # branch like run() does: edge is keyless and ignores the studio config,
+    # needing only OPENAI_API_KEY for the dialogue-script step.
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    manual_dir = tmp_path / "briefing_sources"
+    manual_dir.mkdir()
+    manual_file = manual_dir / "manual.md"
+    manual_file.write_text("Manual source content.", encoding="utf-8")
+
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+render_backend = "edge"
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = []
+exclude = []
+
+[[sources]]
+id = "manual"
+type = "manual"
+label = "Manual"
+path = "{manual_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+    # A studio config file exists — this is the condition that triggered the
+    # original crash. The edge backend must ignore it.
+    studio_config = tmp_path / "studio.json"
+    studio_config.write_text(
+        StudioConfig(
+            show=Show(name="Show", about="About", language="en"),
+            speakers={
+                "speaker1": Speaker(
+                    name="Host A",
+                    about="Analytical",
+                    settings=SpeakerSettings(
+                        voice_id="alloy",
+                        provider="openai",
+                        voice_model="tts-1",
+                    ),
+                ),
+            },
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        brief_app,
+        ["doctor", "--config", str(config_path), "--studio-config", str(studio_config)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Render backend: edge" in result.stdout
+    assert "Render preflight: missing render credentials: OPENAI_API_KEY" in result.stdout
+    assert "- Ingest check: 1 ok in " in result.stdout
+
+
 def test_briefing_doctor_reports_missing_whisper_for_local_media(monkeypatch, tmp_path: Path):
     media_file = tmp_path / "voice.m4a"
     media_file.write_bytes(b"fake audio")
@@ -2117,6 +2295,57 @@ enabled = true
     assert result.exit_code == 0
     assert "Media transcription provider: local" in result.stdout
     assert "- Credentials: missing whisper" in result.stdout
+
+
+def test_briefing_doctor_hints_whisper_cpp_without_model(monkeypatch, tmp_path: Path):
+    media_file = tmp_path / "voice.m4a"
+    media_file.write_bytes(b"fake audio")
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily Brief"
+description = "Workspace for product research."
+timezone = "America/Denver"
+template = "digest"
+max_items = 5
+max_notes = 5
+stale_after_hours = 72
+default_render_profile = "hq"
+media_transcription_provider = "auto"
+database_path = "{tmp_path / "briefing.sqlite3"}"
+output_dir = "{tmp_path / "output"}"
+
+[interests]
+include = []
+exclude = []
+
+[[sources]]
+id = "voice"
+type = "media"
+label = "Voice"
+path = "{media_file}"
+weight = 1.0
+enabled = true
+""",
+        encoding="utf-8",
+    )
+    # whisper.cpp installed, but no usable model and no openai-whisper / API key
+    monkeypatch.setattr("neuralnoise.briefing.cli._local_whisper_available", lambda: False)
+    monkeypatch.setattr("neuralnoise.briefing.cli._openai_whisper_available", lambda: False)
+    monkeypatch.setattr(
+        "neuralnoise.briefing.cli._whisper_cpp_present_without_model", lambda: True
+    )
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    result = runner.invoke(
+        brief_app,
+        ["doctor", "--config", str(config_path), "--skip-ingest"],
+    )
+
+    assert result.exit_code == 0
+    assert "WHISPER_CPP_MODEL" in result.stdout
 
 
 def test_briefing_doctor_reports_missing_google_oauth_files(tmp_path: Path):

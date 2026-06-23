@@ -1311,10 +1311,57 @@ def _resolve_transcription_provider(
 
 
 def _local_whisper_available() -> bool:
+    """True when a local transcription backend is usable.
+
+    openai-whisper (the ``whisper`` CLI) auto-downloads its own weights, so its
+    mere presence on PATH is enough. whisper.cpp (``whisper-cli``) never fetches
+    a model, so it only counts when ``WHISPER_CPP_MODEL`` points at a real file.
+    See docs/specs/briefing-enhancements-2026-06.md (Tranche 4, ticket 7).
+    """
+    return _openai_whisper_available() or _whisper_cpp_available()
+
+
+def _openai_whisper_available() -> bool:
     return shutil.which("whisper") is not None
 
 
+def _whisper_cpp_available() -> bool:
+    return shutil.which("whisper-cli") is not None and _resolve_whisper_cpp_model() is not None
+
+
+def _whisper_cpp_present_without_model() -> bool:
+    """``whisper-cli`` is installed but no usable GGML model is configured.
+
+    Lets ``doctor`` turn the whisper.cpp brew post-install warning into
+    actionable guidance instead of a bare "missing whisper".
+    """
+    return shutil.which("whisper-cli") is not None and _resolve_whisper_cpp_model() is None
+
+
+def _resolve_whisper_cpp_model() -> Path | None:
+    candidate = os.getenv("WHISPER_CPP_MODEL")
+    if not candidate:
+        return None
+    path = Path(candidate).expanduser()
+    return path if path.is_file() else None
+
+
 def _transcribe_media_local(audio_path: Path, transcript_path: Path | None = None) -> str:
+    # Prefer openai-whisper (it fetches its own weights); fall back to whisper.cpp
+    # when only `whisper-cli` + a GGML model (WHISPER_CPP_MODEL) are available.
+    if _openai_whisper_available():
+        text = _run_openai_whisper(audio_path)
+    elif _whisper_cpp_available():
+        text = _run_whisper_cpp(audio_path)
+    else:
+        raise RuntimeError("Whisper CLI is required for local media transcription.")
+    if transcript_path is not None:
+        transcript_path.parent.mkdir(parents=True, exist_ok=True)
+        transcript_path.write_text(text, encoding="utf-8")
+    return text
+
+
+def _run_openai_whisper(audio_path: Path) -> str:
     output_dir = audio_path.parent
     try:
         subprocess.run(
@@ -1339,15 +1386,61 @@ def _transcribe_media_local(audio_path: Path, transcript_path: Path | None = Non
     generated_path = output_dir / f"{audio_path.stem}.txt"
     if not generated_path.exists():
         raise RuntimeError("Whisper CLI did not produce a transcript file.")
-    text = generated_path.read_text(encoding="utf-8").strip()
-    if transcript_path is not None:
-        transcript_path.parent.mkdir(parents=True, exist_ok=True)
-        transcript_path.write_text(text, encoding="utf-8")
     try:
-        return text
+        return generated_path.read_text(encoding="utf-8").strip()
     finally:
         if generated_path.exists():
             generated_path.unlink()
+
+
+def _run_whisper_cpp(audio_path: Path) -> str:
+    model_path = _resolve_whisper_cpp_model()
+    if model_path is None:
+        raise RuntimeError(
+            "whisper.cpp transcription needs a GGML model: set WHISPER_CPP_MODEL to a .bin path."
+        )
+    # whisper.cpp (dr_wav) only decodes 16 kHz mono PCM WAV, but the extracted
+    # audio is mp3 — transcode first. `-of` is an output *prefix*; `-otxt` makes
+    # whisper-cli append `.txt`.
+    stem = audio_path.stem
+    wav_path = audio_path.parent / f"{stem}.whispercpp.wav"
+    output_prefix = audio_path.parent / f"{stem}.whispercpp"
+    generated_path = audio_path.parent / f"{stem}.whispercpp.txt"
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(audio_path), "-ar", "16000", "-ac", "1", str(wav_path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [
+                "whisper-cli",
+                "-m",
+                str(model_path),
+                "-f",
+                str(wav_path),
+                "-otxt",
+                "-of",
+                str(output_prefix),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if not generated_path.exists():
+            raise RuntimeError("whisper.cpp did not produce a transcript file.")
+        return generated_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "whisper.cpp transcription requires both ffmpeg and whisper-cli on PATH."
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"whisper.cpp failed to transcribe {audio_path}") from exc
+    finally:
+        for tmp in (wav_path, generated_path):
+            if tmp.exists():
+                tmp.unlink()
 
 
 def _transcribe_media_openai(audio_path: Path, transcript_path: Path | None = None) -> str:
