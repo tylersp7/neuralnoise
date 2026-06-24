@@ -29,6 +29,7 @@ from neuralnoise.briefing.ingest import (
     _resolve_google_oauth_paths,
     _local_whisper_available,
     _openai_whisper_available,
+    _transcribe_media_local,
     _whisper_cpp_present_without_model,
     ingest_source,
     ingest_sources_with_report,
@@ -37,6 +38,11 @@ from neuralnoise.briefing.ingest import (
 )
 from neuralnoise.briefing.blueprints import coverage_gaps
 from neuralnoise.briefing.models import BriefingNote
+from neuralnoise.briefing.notify import BriefRunSummary, notify as send_notification
+from neuralnoise.briefing.render_verify import (
+    check_audio_completeness,
+    diff_script_vs_transcript,
+)
 from neuralnoise.briefing.planner import build_episode_plan, write_episode_artifacts
 from neuralnoise.briefing.preferences import PreferenceProfile, Rating, build_profile
 from neuralnoise.briefing.query import (
@@ -272,6 +278,12 @@ def run(
         "--citation-strict",
         help="Fail the run when the rendered script drops required citation labels.",
     ),
+    verify_audio_strict: bool = typer.Option(
+        False,
+        "--verify-audio-strict",
+        help="Fail the run when rendered audio is too short for its script "
+        "(default: warn + notify, never skip the brief).",
+    ),
 ):
     """Build a daily briefing bundle and optionally render it."""
     config = load_config(config_path)
@@ -301,102 +313,219 @@ def run(
     write_episode_html(episode, episode_dir / "summary.html")
     typer.secho(f"Wrote briefing bundle to {episode_dir}", fg=typer.colors.GREEN)
 
-    if render and config.render_backend == "edge":
-        backend = build_render_backend(config)
-        missing_render_envs = backend.validate()
-        if missing_render_envs:
-            typer.secho(
-                "Render prerequisites missing: " + ", ".join(missing_render_envs),
-                fg=typer.colors.RED,
-            )
-            raise typer.Exit(1)
-        artifacts = backend.render(
-            episode.name,
-            episode.content_markdown,
-            episode_dir,
-            only_script=only_script,
-        )
-        typer.echo("Rendered artifacts:")
-        for label, path in artifacts.items():
-            typer.echo(f"- {label}: {path}")
-        # Validate citations against the edge backend's plain-text script. Gate on
-        # *invalid* (hallucinated) labels, not coverage — a digest deliberately
-        # speaks only a subset of selected items, so missing_labels is expected.
-        validation = validate_rendered_script_citations(episode, episode_dir / "script.txt")
-        write_validation_report(validation, episode_dir / "render_validation.json")
-        write_citation_appendix(
-            episode, episode_dir / "citation_appendix.md", validation=validation
-        )
-        write_episode_html(episode, episode_dir / "summary.html", validation=validation)
-        if validation.invalid_labels:
-            typer.secho(
-                "Rendered script cites unknown labels: "
-                + ", ".join(f"[{label}]" for label in validation.invalid_labels),
-                fg=typer.colors.RED if citation_strict else typer.colors.YELLOW,
-            )
-            if citation_strict:
+    audio_check = None
+    render_warnings: list[str] = []
+    feed_url: str | None = None
+    try:
+        if render and config.render_backend == "edge":
+            backend = build_render_backend(config)
+            missing_render_envs = backend.validate()
+            if missing_render_envs:
+                typer.secho(
+                    "Render prerequisites missing: " + ", ".join(missing_render_envs),
+                    fg=typer.colors.RED,
+                )
                 raise typer.Exit(1)
-        else:
-            typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
-        typer.secho("Rendered briefing with edge-tts", fg=typer.colors.GREEN)
-    elif render:
-        studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
-        backend = build_render_backend(config)
-        missing_render_envs = backend.validate(studio)
-        if missing_render_envs:
-            typer.secho(
-                "Render prerequisites missing: " + ", ".join(missing_render_envs),
-                fg=typer.colors.RED,
+            artifacts = backend.render(
+                episode.name,
+                episode.content_markdown,
+                episode_dir,
+                only_script=only_script,
             )
-            raise typer.Exit(1)
-        backend.render(
-            episode.name,
-            episode.content_markdown,
-            studio_config=studio,
-            audio_format=audio_format,
-            only_script=only_script,
-            render_profile=render_profile or config.default_render_profile,
-        )
-        copied = copy_rendered_artifacts(
-            episode.name,
-            episode_dir,
-            audio_format=audio_format,
-        )
-        if copied:
-            typer.echo("Copied render artifacts:")
-            for path in copied:
-                typer.echo(f"- {path}")
-        script_path = episode_dir / "script.json"
-        transcript_path = write_transcript_markdown(script_path, episode_dir / "transcript.md")
-        if transcript_path is not None:
-            typer.echo(f"Wrote transcript to {transcript_path}")
-        validation = validate_rendered_script_citations(episode, script_path)
-        write_validation_report(validation, episode_dir / "render_validation.json")
-        write_citation_appendix(
-            episode,
-            episode_dir / "citation_appendix.md",
-            validation=validation,
-        )
-        write_episode_html(
-            episode,
-            episode_dir / "summary.html",
-            validation=validation,
-        )
-        if validation.ok:
-            typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
-        else:
-            typer.secho(
-                "Rendered script is missing citation labels: "
-                + ", ".join(f"[{label}]" for label in validation.missing_labels),
-                fg=typer.colors.YELLOW if not citation_strict else typer.colors.RED,
+            typer.echo("Rendered artifacts:")
+            for label, path in artifacts.items():
+                typer.echo(f"- {label}: {path}")
+            # Validate citations against the edge backend's plain-text script. Gate on
+            # *invalid* (hallucinated) labels, not coverage — a digest deliberately
+            # speaks only a subset of selected items, so missing_labels is expected.
+            validation = validate_rendered_script_citations(episode, episode_dir / "script.txt")
+            write_validation_report(validation, episode_dir / "render_validation.json")
+            write_citation_appendix(
+                episode, episode_dir / "citation_appendix.md", validation=validation
             )
-            if citation_strict:
+            write_episode_html(episode, episode_dir / "summary.html", validation=validation)
+            if validation.invalid_labels:
+                typer.secho(
+                    "Rendered script cites unknown labels: "
+                    + ", ".join(f"[{label}]" for label in validation.invalid_labels),
+                    fg=typer.colors.RED if citation_strict else typer.colors.YELLOW,
+                )
+                if citation_strict:
+                    raise typer.Exit(1)
+            else:
+                typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
+            # Audio integrity: a complete script can still render SHORT audio
+            # (edge-tts truncation, 2026-06-24). Flag it instead of shipping silently.
+            audio_path = artifacts.get("audio")
+            if audio_path is not None:
+                script_text = (episode_dir / "script.txt").read_text(encoding="utf-8")
+                audio_check = check_audio_completeness(
+                    script_text, audio_path, min_ratio=config.min_audio_ratio
+                )
+                (episode_dir / "audio_check.json").write_text(
+                    json.dumps(audio_check.__dict__, indent=2), encoding="utf-8"
+                )
+                typer.secho(
+                    audio_check.summary,
+                    fg=typer.colors.GREEN if audio_check.ok else typer.colors.RED,
+                )
+                if not audio_check.ok:
+                    render_warnings.append(audio_check.summary)
+                    if verify_audio_strict:
+                        raise typer.Exit(1)
+            typer.secho("Rendered briefing with edge-tts", fg=typer.colors.GREEN)
+        elif render:
+            studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
+            backend = build_render_backend(config)
+            missing_render_envs = backend.validate(studio)
+            if missing_render_envs:
+                typer.secho(
+                    "Render prerequisites missing: " + ", ".join(missing_render_envs),
+                    fg=typer.colors.RED,
+                )
                 raise typer.Exit(1)
-        typer.secho("Rendered briefing with NeuralNoise", fg=typer.colors.GREEN)
+            backend.render(
+                episode.name,
+                episode.content_markdown,
+                studio_config=studio,
+                audio_format=audio_format,
+                only_script=only_script,
+                render_profile=render_profile or config.default_render_profile,
+            )
+            copied = copy_rendered_artifacts(
+                episode.name,
+                episode_dir,
+                audio_format=audio_format,
+            )
+            if copied:
+                typer.echo("Copied render artifacts:")
+                for path in copied:
+                    typer.echo(f"- {path}")
+            script_path = episode_dir / "script.json"
+            transcript_path = write_transcript_markdown(script_path, episode_dir / "transcript.md")
+            if transcript_path is not None:
+                typer.echo(f"Wrote transcript to {transcript_path}")
+            validation = validate_rendered_script_citations(episode, script_path)
+            write_validation_report(validation, episode_dir / "render_validation.json")
+            write_citation_appendix(
+                episode,
+                episode_dir / "citation_appendix.md",
+                validation=validation,
+            )
+            write_episode_html(
+                episode,
+                episode_dir / "summary.html",
+                validation=validation,
+            )
+            if validation.ok:
+                typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
+            else:
+                typer.secho(
+                    "Rendered script is missing citation labels: "
+                    + ", ".join(f"[{label}]" for label in validation.missing_labels),
+                    fg=typer.colors.YELLOW if not citation_strict else typer.colors.RED,
+                )
+                if citation_strict:
+                    raise typer.Exit(1)
+            typer.secho("Rendered briefing with NeuralNoise", fg=typer.colors.GREEN)
 
-    if update_feed:
-        feed_path = publish_feed(config, store)
-        typer.secho(f"Wrote feed to {feed_path}", fg=typer.colors.GREEN)
+        if update_feed:
+            feed_path = publish_feed(config, store)
+            feed_url = f"{config.feed_base_url.rstrip('/')}/briefings/latest/output.mp3"
+            typer.secho(f"Wrote feed to {feed_path}", fg=typer.colors.GREEN)
+    except typer.Exit:
+        raise  # intentional abort (missing env / strict gate) — already logged loud
+    except Exception as exc:  # genuine crash — alert, then propagate
+        _notify_run(config, episode, status="failed", error=str(exc))
+        raise
+
+    _notify_run(
+        config,
+        episode,
+        status="warning" if render_warnings else "ok",
+        audio_check=audio_check,
+        warnings=render_warnings,
+        url=feed_url,
+    )
+
+
+def _notify_run(
+    config,
+    episode,
+    *,
+    status: str,
+    audio_check=None,
+    warnings: list[str] | None = None,
+    url: str | None = None,
+    error: str | None = None,
+) -> None:
+    """Build a run summary and dispatch it (a no-op unless ``notify_on`` matches
+    the status and a channel's env vars are set). News vs email is inferred from
+    each item's source type."""
+    source_types = {s.id: s.type for s in config.sources}
+    email_kinds = {"imap", "gmail"}
+    news_kinds = {"rss", "google_news", "github_releases", "reddit", "hackernews", "website"}
+    summary = BriefRunSummary(
+        status=status,
+        item_count=len(episode.items),
+        news_count=sum(1 for it in episode.items if source_types.get(it.source_id) in news_kinds),
+        email_count=sum(1 for it in episode.items if source_types.get(it.source_id) in email_kinds),
+        duration_seconds=audio_check.actual_seconds if audio_check else None,
+        audio_ratio=audio_check.ratio if audio_check else None,
+        url=url,
+        warnings=list(warnings or []),
+        error=error,
+    )
+    sent = send_notification(summary, config)
+    if sent:
+        typer.secho(f"Notified: {', '.join(sent)}", fg=typer.colors.BLUE)
+
+
+@app.command(name="verify-audio")
+def verify_audio(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH, "--config", help="Path to the briefing TOML config."
+    ),
+    episode: str = typer.Option(
+        "latest", help="Episode dir under output_dir, or 'latest'."
+    ),
+    min_run: int = typer.Option(
+        4, help="Min consecutive missing words to report as a dropped run."
+    ),
+):
+    """Deep audio audit: transcribe a rendered episode with local whisper and
+    diff it against the script to surface any narration the TTS dropped (the
+    2026-06-24 post-mortem, packaged — cron it weekly)."""
+    config = load_config(config_path)
+    episode_dir = config.output_dir / ("latest" if episode == "latest" else episode)
+    script_path = episode_dir / "script.txt"
+    audio_path = episode_dir / "output.mp3"
+    for label, path in (("audio", audio_path), ("script", script_path)):
+        if not path.exists():
+            typer.secho(f"No {label} at {path}", fg=typer.colors.RED)
+            raise typer.Exit(1)
+    if not _local_whisper_available():
+        typer.secho(
+            "Local whisper unavailable — install openai-whisper (`whisper`) or "
+            "point WHISPER_CPP_MODEL at a GGML model for whisper.cpp (`whisper-cli`).",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(1)
+    typer.echo(f"Transcribing {audio_path} with local whisper …")
+    transcript = _transcribe_media_local(audio_path)
+    diff = diff_script_vs_transcript(
+        script_path.read_text(encoding="utf-8"), transcript, min_run=min_run
+    )
+    typer.echo(
+        f"script words={diff.script_words}  audio words={diff.audio_words}  "
+        f"gap={diff.gap}  match={diff.ratio:.1%}"
+    )
+    if diff.missing_runs:
+        typer.secho(f"{len(diff.missing_runs)} dropped run(s) in the audio:", fg=typer.colors.RED)
+        for index, run in enumerate(diff.missing_runs, start=1):
+            typer.echo(f"  [{index}] {run}")
+        raise typer.Exit(1)
+    typer.secho("No dropped runs — audio matches the script.", fg=typer.colors.GREEN)
 
 
 @app.command()

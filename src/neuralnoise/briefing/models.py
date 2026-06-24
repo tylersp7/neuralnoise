@@ -34,8 +34,10 @@ BriefingTemplate = Literal[
 RenderProfile = Literal["balanced", "fast", "hq"]
 TranscriptionProvider = Literal["auto", "openai", "local"]
 DetailLevel = Literal["brief", "detailed"]
+NarrationStyle = Literal["dialogue", "narrator"]
 EmailSummaryMode = Literal["full", "key-points", "action-items", "sender-digest"]
 RenderBackend = Literal["neuralnoise", "edge"]
+NotifyOn = Literal["never", "always", "warning", "failure"]
 
 
 class BriefingSource(BaseModel):
@@ -99,6 +101,7 @@ class BriefingConfig(BaseModel):
     news_quota: int = Field(default=0, ge=0, le=20)
     email_quota: int = Field(default=0, ge=0, le=20)
     detail_level: DetailLevel = "brief"
+    narration_style: NarrationStyle = "dialogue"
     max_notes: int = Field(default=5, ge=0, le=20)
     stale_after_hours: int = Field(default=72, ge=1, le=24 * 30)
     news_recency_hours: int = Field(default=72, ge=1, le=24 * 30)
@@ -109,6 +112,11 @@ class BriefingConfig(BaseModel):
     ensure_personal_context: bool = False
     models: ModelRoles = Field(default_factory=ModelRoles)
     render_backend: RenderBackend = "neuralnoise"
+    min_audio_ratio: float = Field(default=0.9, ge=0.0, le=1.0)
+    notify_on: NotifyOn = "never"
+    notify_webhook_url_env: str | None = None
+    notify_telegram_token_env: str | None = None
+    notify_telegram_chat_id_env: str | None = None
     default_render_profile: RenderProfile = "balanced"
     media_transcription_provider: TranscriptionProvider = "auto"
     database_path: Path = Path(".neuralnoise/briefing.sqlite3")

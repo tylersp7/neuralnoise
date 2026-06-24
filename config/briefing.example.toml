@@ -10,6 +10,15 @@ stale_after_hours = 72
 news_recency_hours = 72
 source_diversity_penalty = 0.35
 render_backend = "neuralnoise"
+# "dialogue" (two hosts) or "narrator" (single analyst voice, more detail/minute).
+narration_style = "dialogue"
+# Warn + notify when rendered audio is shorter than this fraction of expected.
+min_audio_ratio = 0.9
+# Morning notification: "never" | "always" | "warning" | "failure" (env-driven channels).
+notify_on = "never"
+# notify_telegram_token_env = "NN_BRIEF_NOTIFY_TELEGRAM_TOKEN"
+# notify_telegram_chat_id_env = "NN_BRIEF_NOTIFY_TELEGRAM_CHAT_ID"
+# notify_webhook_url_env = "NN_BRIEF_NOTIFY_WEBHOOK_URL"
 default_render_profile = "balanced"
 media_transcription_provider = "auto"
 database_path = ".neuralnoise/briefing.sqlite3"

@@ -323,6 +323,67 @@ uv run --no-sync --no-dev nn brief schedule --hour 8 --minute 15 --render-profil
 
 That generated command now includes both a doctor pass and the explicit studio config path so feed-first scheduled runs fail earlier when TTS prerequisites are missing.
 
+## Choose Narration Style
+
+`narration_style` in `[briefing]` controls the spoken format:
+
+- `dialogue` (default) — two hosts (analyst + curious co-host).
+- `narrator` — a single expert-analyst voice, no Q&A, so the words go to substance
+  instead of filler questions. More detail per minute for a personal brief.
+
+Flip it any time; it only affects the edge backend's script step.
+
+## Verify Rendered Audio
+
+edge-tts can silently truncate a long turn (the script is complete but the audio is short).
+`nn brief run --render` now runs a fast duration check after synth: if the audio is shorter
+than `min_audio_ratio` (default 0.9) of its expected length, it logs a loud warning, records
+`audio_check.json`, and carries the warning into the notification. Add `--verify-audio-strict`
+to fail the run instead of warning.
+
+For a deep audit (transcribe the audio with local whisper and diff it against the script to
+surface exactly which words were dropped):
+
+```bash
+uv run --no-sync --no-dev nn brief verify-audio            # latest episode
+uv run --no-sync --no-dev nn brief verify-audio --episode default-briefing-2026-06-24
+```
+
+Needs local whisper (`whisper` from openai-whisper, or `whisper-cli` + `WHISPER_CPP_MODEL`).
+Good as a weekly cron over `latest`.
+
+## Morning Notifications
+
+Turn the silent 07:00 cron into a monitored one. Set `notify_on` in `[briefing]`
+(`never` | `always` | `warning` | `failure`) and point the env-name fields at your secrets:
+
+```toml
+notify_on = "always"
+notify_telegram_token_env = "NN_BRIEF_NOTIFY_TELEGRAM_TOKEN"
+notify_telegram_chat_id_env = "NN_BRIEF_NOTIFY_TELEGRAM_CHAT_ID"
+# notify_webhook_url_env = "NN_BRIEF_NOTIFY_WEBHOOK_URL"   # any POST-{"text":...} endpoint
+```
+
+Then set the values in `.env`. A Telegram bot token + your chat id delivers a phone ping like
+`✅ Daily brief ready: 8 items · 5 news · 3 email · 6:12 · <url>` (or `❌ Daily brief FAILED`).
+With no channel configured it's a logged no-op, so it's safe to leave `notify_on` on.
+
+## Train The Ranker
+
+With `preference_learning_enabled = true`, rate items so the brief learns your taste
+(time-decay term/source/category affinity, surfaced transparently in `score_breakdown`):
+
+```bash
+uv run --no-sync --no-dev nn brief rate <item-id> 5     # more like this
+uv run --no-sync --no-dev nn brief rate <item-id> 1     # less like this
+```
+
+(Item ids are shown in the episode manifest/content. `--signal read|skip|save|replay`
+records implicit engagement instead of an explicit star.)
+
+It's a no-op until you reach `min_ratings` (default 5), so enabling it changes nothing until
+you've actually expressed enough preference.
+
 ## OAuth Notes
 
 Read-only Gmail API, Google Calendar, and Google Tasks OAuth connectors are live (install the

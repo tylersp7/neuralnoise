@@ -34,6 +34,18 @@ ensure_personal_context = false
 # (free/keyless edge-tts; needs the `edge` extra + OPENAI_API_KEY for the
 # dialogue-script step). See docs/local-huxe-quickstart.md.
 render_backend = "neuralnoise"
+# narration_style: "dialogue" (two hosts) or "narrator" (single analyst voice,
+# no Q&A — packs more detail per minute for a personal brief).
+narration_style = "dialogue"
+# Post-render audio gate: flag (warn + notify) when rendered audio is shorter
+# than min_audio_ratio of its expected length — catches edge-tts dropping content.
+min_audio_ratio = 0.9
+# Morning notification: "never" | "always" | "warning" | "failure". Channels are
+# env-driven so secrets stay out of this file; unset env = logged no-op.
+notify_on = "never"
+# notify_webhook_url_env = "NN_BRIEF_NOTIFY_WEBHOOK_URL"
+# notify_telegram_token_env = "NN_BRIEF_NOTIFY_TELEGRAM_TOKEN"
+# notify_telegram_chat_id_env = "NN_BRIEF_NOTIFY_TELEGRAM_CHAT_ID"
 
 # Optional per-role model overrides (cheap planner + premium script, etc.).
 # [briefing.models]

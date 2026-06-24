@@ -144,21 +144,31 @@ class EdgeTTSRenderBackend:
         model = self.config.model_for("script", "gpt-4o-mini")
         client = OpenAI()
         prompt = _build_script_prompt(
-            content_markdown, detailed=self.config.detail_level == "detailed"
+            content_markdown,
+            detailed=self.config.detail_level == "detailed",
+            style=self.config.narration_style,
         )
         response = client.responses.create(model=model, input=prompt)
         return response.output_text
 
 
-def _build_script_prompt(content_markdown: str, detailed: bool) -> str:
-    """Two-host dialogue prompt for the edge backend.
+def _build_script_prompt(
+    content_markdown: str, detailed: bool, *, style: str = "dialogue"
+) -> str:
+    """Build the spoken-script prompt for the edge backend.
 
-    The length guidance must agree with the digest's `detail_level`: a hardcoded
+    Two shapes share one coverage/length contract:
+    - ``dialogue`` (default): two hosts (analyst + curious co-host).
+    - ``narrator``: a single expert analyst monologue — no second host, no Q&A —
+      so the words go to substance instead of filler questions (more detail per
+      minute for a personal brief).
+
+    The length guidance must agree with the digest's ``detail_level``: a hardcoded
     "keep it concise" here previously overrode the "cover each item in depth"
     directive baked into the briefing material, capping output length.
     """
     length_guidance = (
-        "Produce a thorough, long-form dialogue that covers EVERY item in the "
+        "Produce a thorough, long-form script that covers EVERY item in the "
         "material below — every news story AND every email — each as its own "
         "multi-sentence segment with concrete specifics (names, numbers, dates) "
         "and why it matters. Do not skip any item; in particular do not drop the "
@@ -166,12 +176,23 @@ def _build_script_prompt(content_markdown: str, detailed: bool) -> str:
         if detailed
         else "Keep it concise and conversational."
     )
+    if style == "narrator":
+        framing = (
+            "Write a single-narrator audio briefing from the material below, in the "
+            "voice of one expert analyst speaking directly to the listener. There is "
+            "NO second host and NO question-and-answer — do not invent a co-host or "
+            "interview format. Start every paragraph with `[HOST_A]:` at the start of "
+            "the line (one voice throughout)."
+        )
+    else:
+        framing = (
+            "Write a natural two-host audio dialogue from the material below. "
+            "Mark every turn with `[HOST_A]:` or `[HOST_B]:` at the start of the line. "
+            "HOST_A is the analyst; HOST_B is the curious co-host."
+        )
     return (
-        "Write a natural two-host audio dialogue from the briefing material below. "
-        "Mark every turn with `[HOST_A]:` or `[HOST_B]:` at the start of the line. "
-        "HOST_A is the analyst; HOST_B is the curious co-host. Ground every claim in "
-        f"the cited material. {length_guidance} Do not invent specifics or read out "
-        "raw URLs.\n\n"
+        f"{framing} Ground every claim in the cited material. {length_guidance} "
+        "Do not invent specifics or read out raw URLs.\n\n"
         f"{content_markdown}"
     )
 
