@@ -16,6 +16,8 @@ import pytest
 from neuralnoise.briefing.script import Script, ScriptLine
 from neuralnoise.briefing.tts_edge import (
     DEFAULT_VOICES,
+    _sanitize_for_tts,
+    _split_sentences,
     synthesize_dialogue_text,
     synthesize_script,
 )
@@ -112,6 +114,96 @@ def test_no_lines_raises(tmp_path: Path):
             synth_fn=lambda text, voice: b"x",
             combine_fn=_combine,
         )
+
+
+def test_sanitize_strips_citations_markdown_and_ampersand():
+    out = _sanitize_for_tts("**Seltz** raised $12M [S1] for AI & search [s2].")
+    # spoken citation labels and markdown emphasis are gone
+    assert "[S1]" not in out and "[s2]" not in out
+    assert "*" not in out
+    # the literal & that edge-tts skips on becomes a spoken word
+    assert "&" not in out
+    assert "and" in out
+    # no dangling space before the period left by stripping "[S1]"
+    assert "12M for" in out
+
+
+def test_split_sentences_packs_without_breaking_sentences():
+    text = "One sentence here. Two follows it. Three closes things out."
+    # tiny budget forces one chunk per sentence; no sentence is cut
+    chunks = _split_sentences(text, max_chars=20)
+    assert chunks == [
+        "One sentence here.",
+        "Two follows it.",
+        "Three closes things out.",
+    ]
+    # a roomy budget packs them back into a single chunk
+    assert _split_sentences(text, max_chars=200) == [text]
+    # an over-long single sentence is kept intact as its own chunk
+    long_one = "word " * 60
+    assert _split_sentences(long_one.strip(), max_chars=20) == [long_one.strip()]
+
+
+def test_long_turn_is_split_into_multiple_synth_calls(tmp_path: Path):
+    # one speaker turn, many sentences > MAX_CHUNK_CHARS -> several synth calls,
+    # so edge-tts never receives the whole block (the truncation trigger).
+    paragraph = " ".join(f"Sentence number {n} carries enough words here." for n in range(10))
+    calls: list[str] = []
+
+    def fake_synth(text: str, voice: str) -> bytes:
+        calls.append(text)
+        return b"x" * (len(text) * 100)  # plausibly-sized, never "truncated"
+
+    synthesize_script(
+        Script(lines=[ScriptLine(speaker="HOST_A", paragraph=paragraph)]),
+        voices={},
+        out_path=tmp_path / "e.mp3",
+        synth_fn=fake_synth,
+        combine_fn=_combine,
+    )
+    assert len(calls) > 1  # the turn was chunked
+    # every word survives across the chunks, in order
+    assert " ".join(calls).split() == paragraph.split()
+
+
+def test_retry_recovers_from_transient_empty(tmp_path: Path):
+    attempts: list[int] = [0]
+
+    def flaky_synth(text: str, voice: str) -> bytes:
+        attempts[0] += 1
+        return b"" if attempts[0] == 1 else b"recovered"
+
+    out = tmp_path / "e.mp3"
+    synthesize_script(
+        Script(lines=[ScriptLine(speaker="HOST_A", paragraph="Hi.")]),
+        voices={},
+        out_path=out,
+        synth_fn=flaky_synth,
+        combine_fn=_combine,
+    )
+    assert out.read_bytes() == b"recovered"
+    assert attempts[0] == 2  # first empty result was retried
+
+
+def test_short_audio_is_retried(tmp_path: Path):
+    # a long chunk that first comes back implausibly short (edge-tts truncation)
+    # must be retried; the fuller second take wins.
+    long_text = "This sentence is comfortably longer than the size-check threshold."
+    takes = [b"x", b"x" * (len(long_text) * 100)]
+
+    def synth(text: str, voice: str) -> bytes:
+        return takes.pop(0)
+
+    out = tmp_path / "e.mp3"
+    synthesize_script(
+        Script(lines=[ScriptLine(speaker="HOST_A", paragraph=long_text)]),
+        voices={},
+        out_path=out,
+        synth_fn=synth,
+        combine_fn=_combine,
+    )
+    assert out.read_bytes() == b"x" * (len(long_text) * 100)
+    assert not takes  # both takes consumed -> the short one triggered a retry
 
 
 def test_synthesize_dialogue_text_parses_then_synthesizes(tmp_path: Path):

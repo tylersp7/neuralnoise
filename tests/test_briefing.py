@@ -85,6 +85,7 @@ max_items = 5
 max_notes = 3
 database_path = "{tmp_path / "briefing.sqlite3"}"
 output_dir = "{tmp_path / "output"}"
+feed_path = "{tmp_path / "output" / "feed.xml"}"
 
 [interests]
 include = ["openai", "agents"]
@@ -129,6 +130,11 @@ enabled = true
     episode_dir = write_episode_artifacts(config, episode)
     (episode_dir / "output.mp3").write_bytes(b"fake mp3")
     feed_path = publish_feed(config, store)
+
+    # feed must be written inside the test sandbox, never the repo's real
+    # output/briefings/feed.xml (a missing feed_path default once clobbered the
+    # served production feed with this "Test Brief" fixture).
+    assert tmp_path in feed_path.parents
 
     assert "Test Brief" in episode.title
     assert episode.name.startswith("product-research-briefing-")

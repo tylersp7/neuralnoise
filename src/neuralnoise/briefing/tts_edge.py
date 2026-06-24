@@ -15,6 +15,7 @@ Install with: ``uv sync --extra edge``. Two-host default voices mirror hexu.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -28,6 +29,95 @@ DEFAULT_VOICE = "en-US-AndrewNeural"
 
 SynthFn = Callable[[str, str], bytes]
 CombineFn = Callable[[list[bytes]], bytes]
+
+# --- edge-tts robustness knobs -------------------------------------------------
+# edge-tts silently truncates an arbitrary span when handed a long multi-sentence
+# block (rany2/edge-tts#190) and skips on a literal "&" / certain markup. We
+# therefore sanitize, split each turn into sentence-sized chunks (small inputs
+# almost never truncate), and retry a chunk whose audio is empty or implausibly
+# short for its text length.
+MAX_CHUNK_CHARS = 200
+SYNTH_ATTEMPTS = 2
+# Conservative floor: real edge-tts mp3 is ~270 bytes/char; only retry when a
+# chunk's audio is <35% of a 60-bytes/char estimate (i.e. <8% of normal) so the
+# short-audio guard never false-fires on ordinary short sentences.
+_MIN_BYTES_PER_CHAR = 60
+_SHORT_AUDIO_RATIO = 0.35
+_MIN_CHARS_FOR_SIZE_CHECK = 40
+
+_CITATION_RE = re.compile(r"\[S\d+\]", re.IGNORECASE)
+_MD_EMPHASIS_RE = re.compile(r"[*_`#]+")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,;:!?…])")
+_WS_RE = re.compile(r"\s+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _sanitize_for_tts(text: str) -> str:
+    """Strip what edge-tts mishandles: spoken citation labels, markdown, and the
+    literal ``&`` that makes it skip to the next block."""
+    text = _CITATION_RE.sub("", text)
+    text = text.replace("&", " and ")
+    text = _MD_EMPHASIS_RE.sub("", text)
+    text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _split_sentences(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
+    """Pack sentences into chunks of at most ``max_chars`` without ever splitting
+    a sentence. A single over-long sentence becomes its own chunk."""
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        if not current:
+            current = sentence
+        elif len(current) + 1 + len(sentence) <= max_chars:
+            current = f"{current} {sentence}"
+        else:
+            chunks.append(current)
+            current = sentence
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _looks_truncated(text: str, audio: bytes) -> bool:
+    if len(text) < _MIN_CHARS_FOR_SIZE_CHECK:
+        return False
+    return len(audio) < _SHORT_AUDIO_RATIO * _MIN_BYTES_PER_CHAR * len(text)
+
+
+def _synth_chunk(
+    synth: SynthFn, text: str, voice: str, line_index: int, *, attempts: int = SYNTH_ATTEMPTS
+) -> bytes:
+    """Synthesize one chunk, retrying on empty/exception/suspiciously-short audio.
+
+    Keeps the longest non-empty attempt; only fails loud when *every* attempt
+    produced nothing (a partial/silent episode is worse than a clear error).
+    """
+    best = b""
+    last_exc: Exception | None = None
+    for _ in range(attempts):
+        try:
+            audio = synth(text, voice) or b""
+        except Exception as exc:  # transient edge-tts/network failure
+            last_exc = exc
+            audio = b""
+        if len(audio) > len(best):
+            best = audio
+        if best and not _looks_truncated(text, best):
+            return best
+    if not best:
+        if last_exc is not None:
+            raise RuntimeError(
+                f"edge-tts failed on line {line_index} after {attempts} attempts "
+                f"(chunk {text[:40]!r}); failing loud instead of a partial episode"
+            ) from last_exc
+        raise RuntimeError(
+            f"edge-tts returned empty audio for line {line_index} after {attempts} "
+            f"attempts (chunk {text[:40]!r})"
+        )
+    return best  # non-empty but possibly short: best effort beats failing the brief
 
 
 def synthesize_script(
@@ -49,19 +139,12 @@ def synthesize_script(
     segments: list[bytes] = []
     for index, line in enumerate(script.lines, start=1):
         voice = voices.get(line.speaker, default_voice)
-        try:
-            audio = synth(line.paragraph, voice)
-        except Exception as exc:  # fail loud — never emit a partial episode
-            raise RuntimeError(
-                f"edge-tts failed on line {index} (speaker {line.speaker}); "
-                "failing loud instead of emitting a partial or silent episode"
-            ) from exc
-        if not audio:
-            raise RuntimeError(
-                f"edge-tts returned empty audio for line {index} (speaker {line.speaker})"
-            )
-        segments.append(audio)
+        text = _sanitize_for_tts(line.paragraph)
+        for chunk in _split_sentences(text):
+            segments.append(_synth_chunk(synth, chunk, voice, index))
 
+    if not segments:
+        raise RuntimeError("edge-tts: nothing to synthesize after sanitizing the script")
     combined = combine(segments)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
