@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from collections.abc import Callable, Iterator
@@ -110,7 +111,9 @@ def _record_line(line: str, folder: Path, voice: VoiceFn, wait: float) -> Spoken
             problem = exc
             continue
         sound.write_bytes(spoken.audio)
-        times.write_text(json.dumps(spoken.words), encoding="utf-8")
+        unfinished = times.with_suffix(".part")
+        unfinished.write_text(json.dumps(spoken.words), encoding="utf-8")
+        unfinished.replace(times)
         return spoken
     raise RuntimeError(
         f'The voice service did not answer for "{line[:50]}". Finished lines are kept, so '
@@ -226,30 +229,44 @@ def captions_srt(captions: list[dict[str, Any]]) -> str:
 
 
 @contextmanager
-def _page(timeline: dict[str, Any]) -> Iterator[Any]:
+def _browser() -> Iterator[Any]:
     from playwright.sync_api import Error, sync_playwright
 
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.launch()
         except Error as exc:
-            if "playwright install" not in str(exc):
-                raise
             raise RuntimeError(
                 "The browser that draws the video is not installed. Run "
                 "`uv run playwright install chromium` once."
+                if "playwright install" in str(exc)
+                else f"The browser that draws the video did not start: {exc}"
             ) from exc
         try:
-            page = browser.new_page(viewport={"width": 1920, "height": 1080})
-            page.goto(PAGE.as_uri())
-            if too_long := page.evaluate("timeline => window.setup(timeline)", timeline):
-                raise RuntimeError(
-                    f"The text of scene {', '.join(map(str, too_long))} does not fit on the "
-                    "screen. Shorten it in video.json and run this again."
-                )
-            yield page
+            yield browser
         finally:
             browser.close()
+
+
+def _check_tools() -> None:
+    """Find out what is missing now, not after a minute of recording."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("Videos need FFmpeg. Install it and run this again.")
+    with _browser():
+        pass
+
+
+@contextmanager
+def _page(timeline: dict[str, Any]) -> Iterator[Any]:
+    with _browser() as browser:
+        page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.goto(PAGE.as_uri())
+        if too_long := page.evaluate("timeline => window.setup(timeline)", timeline):
+            raise RuntimeError(
+                f"The text of scene {', '.join(map(str, too_long))} does not fit on the "
+                "screen. Shorten it in video.json and run this again."
+            )
+        yield page
 
 
 def _draw(timeline: dict[str, Any], first: int, last: int, out: Path) -> Path:
@@ -283,10 +300,12 @@ def make_video(
     """Write ``video.mp4`` and ``captions.srt`` in ``folder``."""
     from pydub import AudioSegment
 
+    _check_tools()
     work = folder / "work"
     spoken = record(script.spoken_lines(), work, voice, progress=progress)
     timeline = build_timeline(script, spoken, source=source, link=link, credit=credit)
-    (folder / "captions.srt").write_text(captions_srt(timeline["captions"]), encoding="utf-8")
+    captions = work / "captions.srt"
+    captions.write_text(captions_srt(timeline["captions"]), encoding="utf-8")
 
     sound = AudioSegment.silent(duration=round(timeline["length"] * 1000), frame_rate=48000)
     for line, when in zip(spoken, timeline["lines"], strict=True):
@@ -316,5 +335,6 @@ def make_video(
         ],
         check=True,
     )  # fmt: skip
-    # Move the finished file last, so an interrupted run leaves no half video.
+    # Move the finished files last, so an interrupted run leaves the old pair alone.
+    captions.replace(folder / "captions.srt")
     return done.replace(folder / "video.mp4")

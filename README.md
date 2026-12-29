@@ -128,12 +128,18 @@ uv run nn brief video S2                 # record the voice and draw the video
 
 You get a 1080p `video.mp4` with captions and a `captions.srt`, in the episode's folder under
 `videos/`. The script model picks from five kinds of scene (headline, message, steps,
-comparison and number). NeuralNoise then checks every number and every quoted line against the
-story and stops if one doesn't match. It can't judge the rest of the wording, so read the
-script and watch the video before you share it.
+comparison and number). NeuralNoise then looks for each number and quote in the story, and
+stops if one isn't there.
 
-Emails, calendar events and tasks are refused. To show your website at the end, set
-`video_credit` under `[briefing]`.
+That check has limits. A real number can still be used for the wrong thing, a quote can be cut
+short, and words such as "doubled" or "a third" aren't checked. Read the script and watch the
+video before you share it.
+
+The story goes to your script model, and the spoken lines go to Microsoft's free Edge voice
+service. The page that draws the video loads its fonts from Google. Emails, calendar events and
+tasks are refused, and so is any story whose source is no longer in your config.
+
+To show your website at the end, set `video_credit` under `[briefing]`.
 
 ## Make a podcast from an article
 

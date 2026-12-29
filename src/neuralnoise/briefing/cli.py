@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from functools import partial
+import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import shlex
+import subprocess
 from pathlib import Path
 from typing import Literal, NoReturn
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -595,23 +597,34 @@ def video(
             fg=typer.colors.YELLOW,
         )
 
-    folder = episode_dir / "videos" / label
+    # Named after the story too: a rebuilt episode can give its label to another one.
+    story_id = hashlib.sha256(f"{item.source_id} {item.id}".encode()).hexdigest()[:8]
+    folder = episode_dir / "videos" / f"{label}-{story_id}"
     saved = folder / "video.json"
-    if saved.exists() and not rewrite:
+    reused = saved.exists() and not rewrite
+    if reused:
         script, problems = read_video_script(saved.read_text(encoding="utf-8"), item)
     else:
         model = config.model_for("script") or DEFAULT_TEXT_MODEL
         typer.echo(f"Writing the script with {model} ...")
-        script, problems = write_video_script(item, lambda prompt: complete_text(model, prompt))
+        try:
+            script, problems = write_video_script(
+                item, lambda prompt: complete_text(model, prompt)
+            )
+        except Exception as exc:  # a missing key, no network, an unknown model
+            _stop(f"{model} did not answer: {exc}")
         if script is not None:
+            # The newest folder is the latest episode, so leave this one's date alone.
+            before = episode_dir.stat()
             folder.mkdir(parents=True, exist_ok=True)
+            os.utime(episode_dir, ns=(before.st_atime_ns, before.st_mtime_ns))
             saved.write_text(script.model_dump_json(indent=2) + "\n", encoding="utf-8")
     if script is None or problems:
         for problem in problems:
             typer.echo(f"- {problem}")
         _stop(
             f"Fix these in {saved} and run this again, or add --rewrite for a new script."
-            if saved.exists()
+            if reused or script is not None
             else "The model did not write a usable script. Run this again."
         )
     if script_only:
@@ -627,12 +640,12 @@ def video(
         )
     except ImportError as exc:
         _stop(f"Videos need two more packages: uv sync --extra edge --extra video ({exc})")
-    except RuntimeError as exc:
-        _stop(str(exc))
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        _stop(f"The video was not made: {exc}")
     typer.secho(f"Wrote {out}", fg=typer.colors.GREEN)
     typer.echo(
-        "Numbers and quoted lines match the story. Watch it before you share it: the rest "
-        "of the wording is not checked."
+        "Its numbers and quotes are in the story. Watch it before you share it: the rest of "
+        "the wording is not checked."
     )
 
 
@@ -640,6 +653,11 @@ def _story_privacy(config, item) -> Literal["public", "private", "unknown"]:
     """Whether a story can go in a video, from the type of its source."""
     types = {source.id: source.type for source in config.sources}
     source_type, kind = types.get(item.source_id), item_kind(item)
+    if source_type is None:
+        # A saved note, or a source that left the config, so nothing says what it was.
+        return "unknown" if item.source_id == "note" else "private"
+    if (item.url or "").startswith("mailto:"):
+        return "private"
     if source_type in {"imap", "gmail", "google_calendar", "google_tasks"} or kind in {
         "email", "calendar", "tasks",
     }:

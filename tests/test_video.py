@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydub import AudioSegment
 from typer.testing import CliRunner
 
 from neuralnoise.briefing import cli, video_render
@@ -136,6 +138,79 @@ def test_a_number_the_source_does_not_have_is_a_problem(say: str, number: str) -
     problems = find_problems(_with_closing(say), _item())
     assert len(problems) == 1
     assert number in problems[0].lower()
+
+
+@pytest.mark.parametrize(
+    ("story", "say"),
+    [
+        ("Two people were hurt.", "Nine people were hurt."),
+        ("Fines reach a million dollars.", "Fines reach nine million dollars."),
+        ("One hundred people came.", "Nine hundred people came."),
+        ("Twenty people came.", "Twenty-nine people came."),
+        ("It costs $5 and has 12 parts.", "It costs $5tn."),
+        ("It costs $5 and has 12 parts.", "It costs $5 trillion."),
+        ("It grew half a million.", "It grew a million."),
+        ("It grew 5 a day.", "It grew .5 a day."),
+        ("Dozens of people came.", "Hundreds of people came."),
+        ("Forty people came.", "Forty percent of people came."),
+        ("One person came.", "One percent of people came."),
+        ("Two crews and three hundred people.", "Two hundred crews."),
+    ],
+)
+def test_an_invented_number_in_words_is_a_problem(story: str, say: str) -> None:
+    script = _parsed(
+        scenes=[{"kind": "headline", "title": "News", "say": "Here it is."}] * 2,
+        closing={"say": say, "takeaway": "News."},
+    )
+    assert len(find_problems(script, _item(story))) == 1
+
+
+@pytest.mark.parametrize(
+    ("story", "say"),
+    [
+        ("Nine million people came.", "9 million people came."),
+        ("9,000,000 people came.", "Nine million people came."),
+        ("It has 29 parts.", "It has twenty-nine parts."),
+        ("It costs $125.", "It costs a hundred and twenty-five dollars."),
+        ("It costs $203,000.", "It costs two hundred and three thousand dollars."),
+        ("From 200 to 300.", "Between two hundred and three hundred."),
+        ("It has 12 parts.", "It has a dozen parts."),
+        ("It has 24 parts.", "It has two dozen parts."),
+        ("It costs $5 trillion.", "It costs $5tn."),
+        ("It cost $500,000.", "It cost half a million dollars."),
+        ("Forty percent left.", "40% left."),
+        ("The vote was 5-2.", "The vote was five to two."),
+        ("Dozens of people came.", "Dozens came."),
+        ("It opens on the 15th at 10am.", "It opens on the 15 at 10 am."),
+        ("A crew came.", "One of them came."),
+    ],
+)
+def test_the_same_number_in_words_or_digits_passes(story: str, say: str) -> None:
+    script = _parsed(
+        scenes=[{"kind": "headline", "title": "News", "say": "Here it is."}] * 2,
+        closing={"say": say, "takeaway": "News."},
+    )
+    assert find_problems(script, _item(story)) == []
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "'We lied to everyone.'",
+        "\u2018We don\u2019t care.\u2019",
+        "\u00abWe lied.\u00bb",
+        "\u201eWe lied.\u201c",
+        '"We lied to everyone.',
+    ],
+)
+def test_every_kind_of_quotation_mark_is_checked(quote: str) -> None:
+    problems = find_problems(_with_closing(f"The boss said, {quote}"), _item())
+    assert len(problems) == 1
+
+
+def test_an_apostrophe_is_not_a_quotation_mark() -> None:
+    say = "The crews' boss doesn't know the suppliers' names, and that's it."
+    assert find_problems(_with_closing(say), _item()) == []
 
 
 def test_numbers_on_screen_are_checked_too() -> None:
@@ -328,15 +403,23 @@ def _workspace(root: Path, items: list[BriefingItem]) -> Path:
     config.write_text(
         '[briefing]\nid = "t"\nname = "T"\nrender_backend = "edge"\n'
         f'output_dir = "{root / "out"}"\ndatabase_path = "{root / "b.sqlite3"}"\n'
+        + "".join(
+            f'[[sources]]\nid = "{name}"\ntype = "rss"\nurl = "https://e.com"\nlabel = "L"\n'
+            for name in ("local-news", "mine")
+        )
     )
     notes = [BriefingNote(id="n", title="Plumber", content="Call before noon.")]
     episode = EpisodePlan(
         name="ep", title="Ep", template="digest", items=items, notes=notes,
         citations=build_episode_citations(notes, items), content_markdown="",
     )  # fmt: skip
-    (root / "out/ep").mkdir(parents=True)
+    (root / "out/ep").mkdir(parents=True, exist_ok=True)
     (root / "out/ep/manifest.json").write_text(episode.model_dump_json())
     return config
+
+
+def _saved_script(root: Path) -> Path:
+    return next((root / "out/ep/videos").glob("S1-*/video.json"))
 
 
 def _run(config: Path, *args: str) -> Any:
@@ -379,7 +462,7 @@ def test_script_only_writes_a_script_you_can_edit(
     config = _workspace(tmp_path, [_item()])
     result = _run(config, "s1", "--script-only")
     assert result.exit_code == 0, result.output
-    saved = tmp_path / "out/ep/videos/S1/video.json"
+    saved = _saved_script(tmp_path)
     assert json.loads(saved.read_text())["title"] == "Before you pay"
 
     # The second run keeps the edited script instead of paying for another.
@@ -404,9 +487,10 @@ def test_an_edit_that_adds_a_number_stops_before_drawing(
     monkeypatch.setattr(
         cli, "make_video", lambda *_a, **_k: pytest.fail("made a video")
     )
+    monkeypatch.setattr(cli, "complete_text", lambda *_: json.dumps(_script()))
     config = _workspace(tmp_path, [_item()])
-    saved = tmp_path / "out/ep/videos/S1/video.json"
-    saved.parent.mkdir(parents=True)
+    assert _run(config, "S1", "--script-only").exit_code == 0
+    saved = _saved_script(tmp_path)
     saved.write_text(
         json.dumps(_script(closing={"say": "Pay $77.", "takeaway": "Pay."}))
     )
@@ -498,6 +582,78 @@ def test_the_link_on_the_last_card_can_be_typed(url: str | None, shown: str) -> 
     assert cli._short_link(url) == shown
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"source_id": "gone", "category": "newsletters"},
+        {"source_id": "gone", "category": "news"},
+        {"url": "mailto:pat@example.com"},
+    ],
+)
+def test_a_story_whose_source_cannot_be_checked_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes: dict[str, str]
+) -> None:
+    monkeypatch.setattr(
+        cli, "complete_text", lambda *_: pytest.fail("called the model")
+    )
+    result = _run(_workspace(tmp_path, [_item(**changes)]), "S1")
+    assert result.exit_code == 1
+    assert "can share" in result.output
+
+
+def test_a_script_is_not_reused_for_another_story(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def answer(_model: str, prompt: str) -> str:
+        calls.append(prompt)
+        return json.dumps(_script())
+
+    monkeypatch.setattr(cli, "complete_text", answer)
+    config = _workspace(tmp_path, [_item()])
+    assert _run(config, "S1", "--script-only").exit_code == 0
+    # The same day's episode is built again, and another story is now S1.
+    config = _workspace(tmp_path, [_item(id="news-2", source_label="Another Paper")])
+    assert _run(config, "S1", "--script-only").exit_code == 0
+    assert len(calls) == 2
+
+
+def test_making_a_video_does_not_make_an_old_episode_the_latest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "complete_text", lambda *_: json.dumps(_script()))
+    config = _workspace(tmp_path, [_item()])
+    episode = tmp_path / "out/ep"
+    os.utime(episode, (1_000_000, 1_000_000))
+    assert _run(config, "S1", "--script-only").exit_code == 0
+    assert episode.stat().st_mtime == 1_000_000
+
+
+def test_a_failed_model_call_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: str) -> str:
+        raise ValueError("no key")
+
+    monkeypatch.setattr(cli, "complete_text", fail)
+    result = _run(_workspace(tmp_path, [_item()]), "S1")
+    assert result.exit_code == 1
+    assert "no key" in result.output
+
+
+def test_an_unreadable_rewrite_does_not_blame_the_saved_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "complete_text", lambda *_: json.dumps(_script()))
+    config = _workspace(tmp_path, [_item()])
+    assert _run(config, "S1", "--script-only").exit_code == 0
+    monkeypatch.setattr(cli, "complete_text", lambda *_: "Sorry, no.")
+    result = _run(config, "S1", "--rewrite")
+    assert result.exit_code == 1
+    assert "did not write a usable script" in result.output
+
+
 def test_an_unknown_story_is_refused(tmp_path: Path) -> None:
     result = _run(_workspace(tmp_path, [_item()]), "S9")
     assert result.exit_code == 1
@@ -518,6 +674,46 @@ def test_a_recorded_line_is_kept_until_its_text_changes(tmp_path: Path) -> None:
     assert said == ["Recorded line 1 of 2", "Recorded line 2 of 2"]
     video_render.record(["One line.", "Two new lines."], tmp_path, voice)
     assert asked == ["One line.", "Two lines.", "Two new lines."]
+
+
+def test_missing_tools_are_found_before_anything_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    with pytest.raises(RuntimeError, match="FFmpeg"):
+        video_render.make_video(
+            _parsed(), tmp_path, source="x", voice=lambda _: pytest.fail("recorded")
+        )
+
+
+def test_a_real_video_shows_story_text_as_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("playwright")
+    monkeypatch.setattr(video_render, "FPS", 2)
+    silence = tmp_path / "silence.mp3"
+    AudioSegment.silent(duration=300).export(silence, format="mp3")
+
+    def voice(text: str) -> Spoken:
+        return Spoken(text, silence.read_bytes(), [(0.0, 0.2, text)])
+
+    bad = "<img src=x onerror=alert(1)>"
+    script = _parsed(
+        scenes=[{"kind": "headline", "title": bad, "say": "Hello."}] * 2,
+        closing={"say": "Bye.", "takeaway": "Bye."},
+    )
+    try:
+        out = video_render.make_video(script, tmp_path, source=bad, voice=voice)
+    except RuntimeError as exc:
+        if "not installed" not in str(exc):
+            raise
+        pytest.skip(str(exc))
+    assert out == tmp_path / "video.mp4" and out.stat().st_size > 1000
+    assert "Hello." in (tmp_path / "captions.srt").read_text()
+    spoken = [voice(line) for line in script.spoken_lines()]
+    with video_render._page(build_timeline(script, spoken, source=bad)) as page:
+        assert page.evaluate("document.images.length") == 0
+        assert bad in page.content().replace("&lt;", "<").replace("&gt;", ">")
 
 
 def test_the_voice_is_asked_again_after_a_dropout(tmp_path: Path) -> None:
