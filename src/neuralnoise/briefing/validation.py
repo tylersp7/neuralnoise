@@ -24,9 +24,7 @@ class CitationValidationResult(BaseModel):
 
     @property
     def ok(self) -> bool:
-        if self.coverage_required:
-            return not self.missing_labels
-        return not self.invalid_labels
+        return not self.invalid_labels and not (self.coverage_required and self.missing_labels)
 
 
 def validate_rendered_script_citations(

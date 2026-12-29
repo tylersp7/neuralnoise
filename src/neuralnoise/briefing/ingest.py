@@ -899,7 +899,7 @@ def _ingest_website(
     if normalized_previous == normalized_current and normalized_current:
         return [], ["website unchanged"], True
 
-    snapshot_path.write_text(normalized_current, encoding="utf-8")
+    _write_text(snapshot_path, normalized_current)
     diff_excerpt = _summarize_text_diff(normalized_previous, normalized_current)
     content = diff_excerpt or normalized_current[:4000]
     title = source.label
@@ -1439,6 +1439,8 @@ def _spoken_text(segments: list[dict[str, Any]]) -> str:
 
 def _run_openai_whisper(audio_path: Path) -> str:
     output_dir = audio_path.parent
+    generated_path = output_dir / f"{audio_path.stem}.json"
+    generated_path.unlink(missing_ok=True)
     try:
         subprocess.run(
             [
@@ -1462,7 +1464,6 @@ def _run_openai_whisper(audio_path: Path) -> str:
         raise RuntimeError("Whisper CLI is required for local media transcription.") from exc
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"Whisper CLI failed to transcribe {audio_path}") from exc
-    generated_path = output_dir / f"{audio_path.stem}.json"
     if not generated_path.exists():
         raise RuntimeError("Whisper CLI did not produce a transcript file.")
     try:
@@ -1720,7 +1721,10 @@ def _read_or_compute_text_cache(
     cache_path = cache_dir / namespace / f"{_safe_cache_key(key)}.json"
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     if cache_path.exists():
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except ValueError:  # half written by an interrupted run
+            cached = {}
         if cached.get("fingerprint") == fingerprint:
             return str(cached.get("text", "")), True
     text = str(compute() or "")

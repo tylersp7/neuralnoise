@@ -134,7 +134,9 @@ def validation_ok(validation: dict, episode_dir: Path) -> bool:
     coverage_required = validation.get(
         "coverage_required", not (episode_dir / "script.txt").exists()
     )
-    return not validation.get("missing_labels" if coverage_required else "invalid_labels")
+    return not validation.get("invalid_labels") and not (
+        coverage_required and validation.get("missing_labels")
+    )
 
 
 def collect_episode_audit_row(episode_dir: Path) -> EpisodeAuditRow:

@@ -279,7 +279,8 @@ def run(
     citation_strict: bool = typer.Option(
         False,
         "--citation-strict",
-        help="Fail the run when the rendered script drops required citation labels.",
+        help="Fail the run when the script cites an unknown source or, with the "
+        "neuralnoise backend, leaves one out.",
     ),
     verify_audio_strict: bool = typer.Option(
         False,
@@ -427,9 +428,16 @@ def run(
             if validation.ok:
                 typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
             else:
+                problems = [
+                    f"{problem}: " + ", ".join(f"[{label}]" for label in labels)
+                    for problem, labels in (
+                        ("cites unknown sources", validation.invalid_labels),
+                        ("is missing citation labels", validation.missing_labels),
+                    )
+                    if labels
+                ]
                 typer.secho(
-                    "Rendered script is missing citation labels: "
-                    + ", ".join(f"[{label}]" for label in validation.missing_labels),
+                    "Rendered script " + "; ".join(problems),
                     fg=typer.colors.YELLOW if not citation_strict else typer.colors.RED,
                 )
                 if citation_strict:
@@ -721,7 +729,7 @@ def doctor(
             "missing — download a ggml .bin and set WHISPER_CPP_MODEL, or install openai-whisper."
         )
 
-    script_model = config.model_for("script")
+    script_model = (config.model_for("script") or "").removeprefix("openai:")
     if script_model in OPENAI_SHUTDOWNS:
         lines.append(
             f"- Script model: {script_model} stops working on {OPENAI_SHUTDOWNS[script_model]}. "
@@ -814,10 +822,11 @@ def schedule(
     """Print a launchd plist snippet and command for scheduled runs."""
     config = load_config(config_path)
     profile = render_profile or config.default_render_profile
+    configs = shlex.join(["--config", str(config_path), "--studio-config", str(studio_config)])
     run_cmd = (
         f"cd {shlex.quote(str(Path.cwd()))} && "
-        f"uv run --no-sync --no-dev nn brief doctor --config {config_path} --studio-config {studio_config} && "
-        f"uv run --no-sync --no-dev nn brief run --render --render-profile {profile} --config {config_path} --studio-config {studio_config}"
+        f"uv run --no-sync --no-dev nn brief doctor {configs} && "
+        f"uv run --no-sync --no-dev nn brief run --render --render-profile {profile} {configs}"
     )
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

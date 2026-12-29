@@ -3092,3 +3092,52 @@ def test_verify_audio_checks_the_latest_episode_by_default(monkeypatch, tmp_path
     result = runner.invoke(brief_app, ["verify-audio", "--config", str(config_path)])
     assert result.exit_code == 0, result.output
     assert "match=100.0%" in result.output
+
+
+def test_a_studio_script_that_cites_an_unknown_source_fails(tmp_path: Path):
+    from neuralnoise.briefing.audit import collect_episode_audit_row
+
+    config, episode = _config_and_two_item_episode(tmp_path)
+    episode_dir = write_episode_artifacts(config, episode)
+
+    def status(text: str) -> tuple[bool, str]:
+        script = episode_dir / "script.json"
+        segment = {"id": 1, "speaker": "speaker1", "content": text}
+        script.write_text(
+            json.dumps({"sections": {"1": {"segments": [segment]}}}), encoding="utf-8"
+        )
+        result = validate_rendered_script_citations(episode, script)
+        write_validation_report(result, episode_dir / "render_validation.json")
+        return result.ok, collect_episode_audit_row(episode_dir).status
+
+    assert status("One. [S1] Two. [S2]") == (True, "passed")
+    assert status("One. [S1] Two. [S2] Invented. [S9]") == (False, "failed")
+    assert status("One. [S1]") == (False, "failed")
+
+
+def test_doctor_also_warns_when_the_provider_is_named(tmp_path: Path):
+    config_path = _write_basic_config(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text + '\n[briefing.models]\nscript = "openai:gpt-4o"\n', encoding="utf-8"
+    )
+    result = runner.invoke(brief_app, ["doctor", "--skip-ingest", "--config", str(config_path)])
+    assert "gpt-4o stops working on January 14, 2027" in result.output
+
+
+def test_a_damaged_text_cache_is_computed_again(tmp_path: Path):
+    from neuralnoise.briefing.ingest import _read_or_compute_text_cache
+
+    cached = tmp_path / "docs" / "a.json"
+    cached.parent.mkdir()
+    cached.write_text('{"fingerprint": "f", "te', encoding="utf-8")
+    assert _read_or_compute_text_cache(tmp_path, "docs", "a", "f", lambda: "new") == ("new", False)
+
+
+def test_schedule_quotes_config_paths_with_spaces(tmp_path: Path):
+    folder = tmp_path / "my briefings"
+    folder.mkdir()
+    config_path = _write_basic_config(folder)
+    result = runner.invoke(brief_app, ["schedule", "--config", str(config_path)])
+    assert result.exit_code == 0, result.output
+    assert f"--config '{config_path}'" in result.output

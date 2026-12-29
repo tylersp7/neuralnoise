@@ -110,6 +110,7 @@ Thumbs.db
 .neuralnoise/
 briefing.toml
 briefing_sources/
+client_secret*.json
 neuralnoise.json
 chroma/
 data/

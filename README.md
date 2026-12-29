@@ -18,8 +18,8 @@ made-up news and runs in your browser.
 - **Chooses** by your interests, how recent a story is and how you rated earlier ones. It
   records why each story was picked.
 - **Speaks** as one narrator or two hosts, with a transcript.
-- **Checks itself.** It flags a script that cites a source it was not given, and audio that
-  came out shorter than the script.
+- **Checks itself.** It flags a script that cites a source it was not given. With the free
+  Edge voices, it also flags audio that came out shorter than the script.
 - **Delivers** an MP3 and a private podcast feed on your computer, with an optional Telegram
   or webhook message when it is ready.
 
@@ -46,11 +46,12 @@ uv sync --extra edge
 uv run nn brief init
 ```
 
-This creates `briefing.toml`. Write a few lines in `briefing_sources/manual.md`, or change
-`enabled = false` to `true` on a source in `briefing.toml` (Hacker News needs no account).
-Then build a written briefing, which needs no API key:
+This creates `briefing.toml`. Add a note, or change `enabled = false` to `true` on a source in
+`briefing.toml` (Hacker News needs no account). Then build a written briefing, which needs no
+API key:
 
 ```bash
+uv run nn brief note add --title "Friday" "Call the plumber before noon."
 uv run nn brief run
 ```
 
@@ -77,7 +78,7 @@ Put `uv run` in front of each one.
 | `nn brief doctor` | Check settings, keys and sources |
 | `nn brief source status` | Show which sources have gone quiet |
 | `nn brief history` | List recent briefings and whether they passed their checks |
-| `nn brief verify-audio` | Transcribe the latest episode and look for missing words |
+| `nn brief verify-audio` | Transcribe the latest Edge-voice episode and look for missing words (needs Whisper) |
 | `nn brief feed`, then `nn brief serve` | Offer the episodes as a private podcast feed |
 | `nn brief schedule --hour 7` | Print a daily schedule for macOS |
 
@@ -95,12 +96,16 @@ sign-in, narration styles, notifications and schedules.
 | Reading it aloud | Microsoft Edge voices (free, no key) or ElevenLabs | Kokoro or Qwen3-TTS |
 | Transcribing recordings | OpenAI | Whisper or whisper.cpp |
 
-To write the script with a local model, add this at the end of `briefing.toml`:
+To write the script for the Edge voices with a local model, add this at the end of
+`briefing.toml`:
 
 ```toml
 [briefing.models]
 script = "ollama:qwen3"
 ```
+
+Ollama's default limit can be too small for a long briefing. If stories go missing, raise its
+[context length](https://docs.ollama.com/context-length).
 
 For local voices, run `uv sync --extra edge --extra kokoro`, set
 `render_backend = "neuralnoise"` and run `uv run nn init` to choose the

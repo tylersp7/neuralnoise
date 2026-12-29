@@ -260,6 +260,10 @@ The script is written by OpenAI's `gpt-6-luna` unless you name another model at 
 script = "ollama:qwen3"
 ```
 
+This setting is for `render_backend = "edge"`; the `neuralnoise` backend takes its models from
+`neuralnoise.json`. Ollama can cut off a long briefing without saying so. If stories go
+missing, give it more room by starting it with a larger `OLLAMA_CONTEXT_LENGTH`.
+
 ## Audit A Briefing
 
 Print a compact health summary for the latest episode:

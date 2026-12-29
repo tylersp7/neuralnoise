@@ -85,6 +85,21 @@ def fake_whisper(
     return command
 
 
+def test_a_result_left_by_an_earlier_run_is_not_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "audio.json").write_text(
+        json.dumps({"segments": [{"text": "Old words."}]})
+    )
+    # Whisper can skip a file it cannot read and still report success.
+    monkeypatch.setattr(
+        "neuralnoise.briefing.ingest.subprocess.run",
+        lambda cmd, **_: subprocess.CompletedProcess(cmd, 0),
+    )
+    with pytest.raises(RuntimeError, match="did not produce a transcript"):
+        ingest._run_openai_whisper(tmp_path / "audio.mp3")
+
+
 def test_words_whisper_invents_on_silence_are_left_out(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
