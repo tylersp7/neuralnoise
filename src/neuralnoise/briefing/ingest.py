@@ -1116,12 +1116,11 @@ def _rss_entry_to_item(source: BriefingSource, entry: ET.Element) -> BriefingIte
     title = _find_text(entry, "title") or "Untitled"
     link = _find_text(entry, "link") or _find_atom_link(entry)
     guid = _find_text(entry, "guid") or link or title
-    summary = (
-        _find_text(entry, "description")
-        or _find_text(entry, "summary")
-        or _find_text(entry, "{http://www.w3.org/2005/Atom}summary")
-        or ""
-    )
+    summary = _find_text(entry, "description") or _find_text(entry, "summary") or ""
+    # Many feeds send the whole article next to its summary.
+    full_text = clean_untrusted_text(_find_full_text(entry))
+    content = max(clean_untrusted_text(summary), full_text, key=len)
+    publisher = entry.find("source")
     published = (
         _find_text(entry, "pubDate")
         or _find_text(entry, "published")
@@ -1129,17 +1128,33 @@ def _rss_entry_to_item(source: BriefingSource, entry: ET.Element) -> BriefingIte
         or _find_text(entry, "{http://www.w3.org/2005/Atom}published")
         or _find_text(entry, "{http://www.w3.org/2005/Atom}updated")
     )
-    content = clean_untrusted_text(summary)
     return BriefingItem(
         id=_stable_id(source.id, guid, title),
         source_id=source.id,
         source_label=source.label,
         title=clean_untrusted_text(title, max_chars=300),
         url=link,
+        publisher_url=(
+            publisher.get("url")
+            if publisher is not None and _is_google_news(link)
+            else None
+        ),
         content=content,
         published_at=_parse_date(published),
         category=source.category,
     )
+
+
+def _is_google_news(link: str | None) -> bool:
+    return urlparse(link or "").hostname == "news.google.com"
+
+
+def _find_full_text(entry: ET.Element) -> str:
+    full = entry.find("{http://purl.org/rss/1.0/modules/content/}encoded")
+    if full is None:
+        full = entry.find("{http://www.w3.org/2005/Atom}content")
+    # Atom can hold the article as elements instead of text.
+    return "" if full is None else " ".join(full.itertext())
 
 
 def _find_text(entry: ET.Element, tag: str) -> str | None:

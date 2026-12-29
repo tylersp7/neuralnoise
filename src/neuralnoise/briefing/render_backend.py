@@ -146,15 +146,20 @@ class EdgeTTSRenderBackend:
         artifacts = {"script": script_path, "transcript": transcript_path}
 
         if not only_script:
-            audio_path = synthesize_script(
-                script,
-                self._voices,
-                episode_dir / "output.mp3",
-                synth_fn=self._synth_fn,
-                combine_fn=self._combine_fn,
-            )
-            artifacts["audio"] = audio_path
+            artifacts["audio"] = self.record(episode_dir)
         return artifacts
+
+    def record(self, episode_dir: Path) -> Path:
+        """Read the saved script of an episode aloud, continuing an unfinished recording."""
+        dialogue = (episode_dir / "script.txt").read_text(encoding="utf-8")
+        return synthesize_script(
+            parse_dialogue_script(dialogue, title=episode_dir.name),
+            self._voices,
+            episode_dir / "output.mp3",
+            synth_fn=self._synth_fn,
+            combine_fn=self._combine_fn,
+            pieces_dir=episode_dir / "voice",
+        )
 
     def _generate_script(self, content_markdown: str) -> str:
         model = self._script_model()

@@ -23,6 +23,9 @@ max_items = 12
 max_notes = 5
 stale_after_hours = 72
 news_recency_hours = 72
+# Many news feeds send only headlines. When true, the briefing reads the articles behind
+# them with Firecrawl, which gets those headlines and links (never your email or notes).
+read_articles = true
 source_diversity_penalty = 0.35
 preference_learning_enabled = false
 preference_half_life_days = 30.0

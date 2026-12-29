@@ -118,6 +118,9 @@ class BriefingConfig(BaseModel):
     min_ratings: int = Field(default=5, ge=1, le=1000)
     ensure_personal_context: bool = False
     models: ModelRoles = Field(default_factory=ModelRoles)
+    # Read the full article behind a news story whose feed sent only a headline. This
+    # sends those headlines and links to Firecrawl.
+    read_articles: bool = False
     render_backend: RenderBackend = "neuralnoise"
     min_audio_ratio: float = Field(default=0.9, ge=0.0, le=1.0)
     notify_on: NotifyOn = "never"
@@ -148,6 +151,8 @@ class BriefingItem(BaseModel):
     source_label: str
     title: str
     url: str | None = None
+    # The website of the story's publisher, when ``url`` leads somewhere else first.
+    publisher_url: str | None = None
     content: str
     published_at: datetime | None = None
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

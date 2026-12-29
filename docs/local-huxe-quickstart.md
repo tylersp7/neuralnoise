@@ -112,6 +112,23 @@ uv run --no-sync --no-dev nn brief ingest --dry-run
 uv run --no-sync --no-dev nn brief run --dry-run
 ```
 
+## Read The Full Articles
+
+Many news feeds send only a headline. To read the articles behind them, set this in
+`briefing.toml`:
+
+```toml
+[briefing]
+read_articles = true
+```
+
+It covers `rss`, `google_news` and `hackernews` sources, and only the stories picked for the
+episode. Pages are found and read with Firecrawl, which gets the headline and link;
+`FIRECRAWL_API_KEY` in `.env` raises its limits. An article is used only when its own headline
+matches the story. Otherwise the story keeps what the feed sent.
+
+A source that does not answer is reported, and the briefing goes on without it.
+
 ## Build A Briefing Bundle
 
 ```bash
@@ -263,6 +280,13 @@ script = "ollama:qwen3"
 This setting is for `render_backend = "edge"`; the `neuralnoise` backend takes its models from
 `neuralnoise.json`. Ollama can cut off a long briefing without saying so. If stories go
 missing, give it more room by starting it with a larger `OLLAMA_CONTEXT_LENGTH`.
+
+If the voice service stops answering, the script and the finished parts are kept. Continue later,
+without paying for a new script:
+
+```bash
+uv run nn brief audio
+```
 
 ## Audit A Briefing
 
