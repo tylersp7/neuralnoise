@@ -31,6 +31,13 @@ BriefingTemplate = Literal[
     "study-notes",
     "conversation",
 ]
+# OpenAI model for the spoken script, `nn brief ask` and translation.
+DEFAULT_TEXT_MODEL = "gpt-6-luna"
+# Models OpenAI has announced it is turning off, for `nn brief doctor`:
+# https://developers.openai.com/api/docs/deprecations
+OPENAI_SHUTDOWNS = dict.fromkeys(
+    ("gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini"), "January 14, 2027"
+)
 RenderProfile = Literal["balanced", "fast", "hq"]
 TranscriptionProvider = Literal["auto", "openai", "local"]
 DetailLevel = Literal["brief", "detailed"]

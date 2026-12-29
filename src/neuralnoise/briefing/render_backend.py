@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 
 from pydantic import ValidationError
 
-from neuralnoise.briefing.models import BriefingConfig
+from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL, BriefingConfig
 from neuralnoise.briefing.script import parse_dialogue_script
 from neuralnoise.briefing.tts_edge import (
     DEFAULT_VOICES,
@@ -112,11 +112,15 @@ class EdgeTTSRenderBackend:
         self._voices = voices or DEFAULT_VOICES
 
     def validate(self) -> list[str]:
-        # edge-tts is keyless; the dialogue-script step needs OpenAI (unless a
-        # script_fn is injected).
-        if self._script_fn is None and os.getenv("OPENAI_API_KEY") is None:
-            return ["OPENAI_API_KEY"]
-        return []
+        # edge-tts is keyless; the dialogue-script step needs its model's key (unless
+        # a script_fn is injected).
+        if self._script_fn is not None:
+            return []
+        model = self._script_model()
+        return _missing_api_keys(model if _names_provider(model) else f"openai:{model}")
+
+    def _script_model(self) -> str:
+        return self.config.model_for("script") or DEFAULT_TEXT_MODEL
 
     def render(
         self,
@@ -153,17 +157,32 @@ class EdgeTTSRenderBackend:
         return artifacts
 
     def _generate_script(self, content_markdown: str) -> str:
-        from openai import OpenAI
-
-        model = self.config.model_for("script", "gpt-4o-mini")
-        client = OpenAI()
+        model = self._script_model()
         prompt = _build_script_prompt(
             content_markdown,
             detailed=self.config.detail_level == "detailed",
             style=self.config.narration_style,
         )
-        response = client.responses.create(model=model, input=prompt)
+        if _names_provider(model):
+            import any_llm
+
+            completion = any_llm.completion(
+                model=model, messages=[{"role": "user", "content": prompt}]
+            )
+            text = completion.choices[0].message.content or ""
+            # Local reasoning models can think out loud before the script.
+            return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+        from openai import OpenAI
+
+        response = OpenAI().responses.create(model=model, input=prompt)
         return response.output_text
+
+
+def _names_provider(model: str) -> bool:
+    """Whether ``model`` is an any-llm name (``ollama:qwen3``). A bare name, or a
+    fine-tuned one (``ft:...``), is an OpenAI model."""
+    return ":" in model and not model.startswith("ft:")
 
 
 def _build_script_prompt(
@@ -206,7 +225,11 @@ def _build_script_prompt(
         )
     return (
         f"{framing} Ground every claim in the cited material. {length_guidance} "
-        "Do not invent specifics or read out raw URLs.\n\n"
+        "Do not invent specifics or read out raw URLs. Quote only what the material "
+        "says word for word; put everything else in your own words. Use plain spoken "
+        "English, and skip stock phrases such as \"let's dive in\", \"delve\", "
+        "\"game-changer\", \"in today's fast-paced world\" and \"it's important to "
+        "note\".\n\n"
         f"{content_markdown}"
     )
 

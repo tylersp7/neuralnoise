@@ -3,7 +3,7 @@
 ## Initialize
 
 ```bash
-cd ~/DevVault/neuralnoise
+cd neuralnoise   # the folder you cloned
 uv run --no-sync --no-dev nn brief init
 ```
 
@@ -89,11 +89,12 @@ Set `briefing.media_transcription_provider` to control fallback behavior:
 
 - `auto` prefers a local whisper install and falls back to OpenAI when `OPENAI_API_KEY` is available
 - `local` requires a local whisper backend
-- `openai` requires `OPENAI_API_KEY`
+- `openai` requires `OPENAI_API_KEY` and sends the audio to OpenAI (`gpt-transcribe`)
 
 The local backend is one of two whisper CLIs, preferred in this order:
 
 1. **openai-whisper** (recommended) — `pipx install openai-whisper` (or `pip install openai-whisper`). Provides the `whisper` command and **auto-downloads** its model weights (~1.5 GB for the default `turbo`) to `~/.cache/whisper` on first run. Needs `ffmpeg` on PATH.
+   Set `WHISPER_MODEL` (for example `base.en`) to use a smaller, faster model.
 2. **whisper.cpp** (`brew install whisper-cpp`) — provides `whisper-cli`. It does **not** download a model, so set `WHISPER_CPP_MODEL` to a GGML `.bin` you've downloaded (from <https://huggingface.co/ggerganov/whisper.cpp/tree/main>); otherwise it is ignored and `doctor` will tell you so. Also needs `ffmpeg`.
 
 For non-sidecar media, transcript jobs are now resumable. The workflow persists extracted audio, transcript output, and job state under `.neuralnoise/cache/media_jobs/`, so a failed or interrupted transcription can retry from the cached job artifacts instead of reprocessing the source media from scratch.
@@ -244,12 +245,20 @@ uv sync --extra edge
 uv run --no-sync --no-dev nn brief run --render
 ```
 
-The `edge` backend turns the briefing into a two-host dialogue (one OpenAI call
-for the script — `OPENAI_API_KEY` required), then synthesizes it with edge-tts
+The `edge` backend turns the briefing into a spoken script with one AI call, then synthesizes it with edge-tts
 (no TTS key needed) into `output/briefings/<episode>/output.mp3`. Synthesis is
 per-line and fails loud, so a missing line errors rather than producing a silent
 episode. Default voices are `en-US-AndrewNeural` (HOST_A) / `en-US-AvaNeural`
 (HOST_B). Use `--only-script` to write just the dialogue without audio.
+
+The script is written by OpenAI's `gpt-6-luna` unless you name another model at the end of
+`briefing.toml`. A name with a provider in front goes to that provider, so
+`ollama:<model>` runs on your computer and needs no key:
+
+```toml
+[briefing.models]
+script = "ollama:qwen3"
+```
 
 ## Audit A Briefing
 
@@ -374,6 +383,7 @@ With `preference_learning_enabled = true`, rate items so the brief learns your t
 (time-decay term/source/category affinity, surfaced transparently in `score_breakdown`):
 
 ```bash
+uv run --no-sync --no-dev nn brief rate                 # go through the latest episode
 uv run --no-sync --no-dev nn brief rate <item-id> 5     # more like this
 uv run --no-sync --no-dev nn brief rate <item-id> 1     # less like this
 ```

@@ -5,8 +5,10 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import shlex
 from pathlib import Path
 from typing import Literal
+from xml.sax.saxutils import escape
 
 import typer
 
@@ -17,6 +19,7 @@ from neuralnoise.briefing.audit import (
     render_audit_index,
     render_history_index,
     render_audit_summary,
+    validation_ok,
 )
 from neuralnoise.briefing.config import (
     DEFAULT_CONFIG_PATH,
@@ -37,7 +40,7 @@ from neuralnoise.briefing.ingest import (
     write_ingest_report,
 )
 from neuralnoise.briefing.blueprints import coverage_gaps
-from neuralnoise.briefing.models import BriefingNote
+from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL, OPENAI_SHUTDOWNS, BriefingNote
 from neuralnoise.briefing.notify import BriefRunSummary, notify as send_notification
 from neuralnoise.briefing.render_verify import (
     check_audio_completeness,
@@ -501,7 +504,9 @@ def verify_audio(
     diff it against the script to surface any narration the TTS dropped (the
     2026-06-24 post-mortem, packaged — cron it weekly)."""
     config = load_config(config_path)
-    episode_dir = config.output_dir / ("latest" if episode == "latest" else episode)
+    episode_dir = config.output_dir / episode
+    if episode == "latest":
+        episode_dir = latest_episode_dir(config.output_dir) or episode_dir
     script_path = episode_dir / "script.txt"
     audio_path = episode_dir / "output.mp3"
     for label, path in (("audio", audio_path), ("script", script_path)):
@@ -716,6 +721,13 @@ def doctor(
             "missing — download a ggml .bin and set WHISPER_CPP_MODEL, or install openai-whisper."
         )
 
+    script_model = config.model_for("script")
+    if script_model in OPENAI_SHUTDOWNS:
+        lines.append(
+            f"- Script model: {script_model} stops working on {OPENAI_SHUTDOWNS[script_model]}. "
+            f'Set script = "{DEFAULT_TEXT_MODEL}" under [briefing.models].'
+        )
+
     backend = build_render_backend(config)
     if config.render_backend == "edge":
         # edge-tts is keyless and ignores the studio config; only the
@@ -765,7 +777,9 @@ def doctor(
         validation_path = config.output_dir / latest_name / "render_validation.json"
         if validation_path.exists():
             validation = json.loads(validation_path.read_text(encoding="utf-8"))
-            latest_status = "passed" if not validation.get("missing_labels") else "failed"
+            latest_status = (
+                "passed" if validation_ok(validation, validation_path.parent) else "failed"
+            )
         else:
             latest_status = "no-validation"
         lines.append(f"- Latest run: {latest_name} ({latest_status})")
@@ -801,7 +815,7 @@ def schedule(
     config = load_config(config_path)
     profile = render_profile or config.default_render_profile
     run_cmd = (
-        f"cd ~/DevVault/neuralnoise && "
+        f"cd {shlex.quote(str(Path.cwd()))} && "
         f"uv run --no-sync --no-dev nn brief doctor --config {config_path} --studio-config {studio_config} && "
         f"uv run --no-sync --no-dev nn brief run --render --render-profile {profile} --config {config_path} --studio-config {studio_config}"
     )
@@ -815,7 +829,7 @@ def schedule(
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>{run_cmd}</string>
+    <string>{escape(run_cmd)}</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>
@@ -847,7 +861,7 @@ def ask(
     ),
     limit: int = typer.Option(6, help="Maximum notes/items to retrieve."),
     item_limit: int = typer.Option(250, help="Maximum stored items to search."),
-    model: str = typer.Option("gpt-4o-mini", help="OpenAI model for synthesis."),
+    model: str = typer.Option(DEFAULT_TEXT_MODEL, help="OpenAI model for synthesis."),
     no_llm: bool = typer.Option(
         False,
         "--no-llm",
@@ -1089,8 +1103,12 @@ def note_show(
 
 @app.command()
 def rate(
-    item_id: str = typer.Argument(..., help="Item id (as shown in the episode manifest/content)."),
-    rating: float = typer.Argument(..., help="Star rating 1-5 (5 = more like this)."),
+    item_id: str | None = typer.Argument(
+        None,
+        help="Item id (as shown in the episode manifest/content). Leave it out to go "
+        "through the latest episode's stories one by one.",
+    ),
+    rating: float | None = typer.Argument(None, help="Star rating 1-5 (5 = more like this)."),
     config_path: Path = typer.Option(
         DEFAULT_CONFIG_PATH, "--config", help="Path to the briefing TOML config."
     ),
@@ -1099,17 +1117,26 @@ def rate(
         help="Rating signal: explicit | read | skip | replay | save | dismiss.",
     ),
 ):
-    """Record a preference rating for an item to train the ranker.
+    """Rate stories so the next briefings bring more of what you like.
 
+    With no arguments it asks about each story of the latest episode.
     Ratings feed the preference-learning ranker (enable it with
     `preference_learning_enabled = true` in the config).
     """
-    if signal == "explicit" and not (1.0 <= rating <= 5.0):
-        raise typer.BadParameter("Explicit rating must be between 1 and 5.")
+    if item_id is not None:
+        if rating is None:
+            raise typer.BadParameter("Add a rating from 1 to 5 after the item id.")
+        if signal == "explicit" and not (1.0 <= rating <= 5.0):
+            raise typer.BadParameter("Explicit rating must be between 1 and 5.")
 
     config = load_config(config_path)
     store = BriefingStore(config.database_path)
     store.init()
+
+    if item_id is None:
+        _rate_latest_episode(config, store)
+        _echo_learning_status(config, store)
+        return
 
     item = store.get_item(config.id, item_id)
     if item is None:
@@ -1119,20 +1146,63 @@ def rate(
         )
         raise typer.Exit(code=1)
 
+    _add_rating(config, store, item, rating, signal)
+    typer.echo(f"Recorded {signal} rating {rating:g} for '{item.title}'.")
+    _echo_learning_status(config, store)
+
+
+def _add_rating(config, store: BriefingStore, item, rating: float, signal: str) -> None:
+    # Saved items do not keep their category, so take it from the source.
+    categories = {source.id: source.category for source in config.sources}
     store.add_rating(
         config.id,
         Rating(
             item_key=item.id,
             title=item.title,
             source_id=item.source_id,
-            category=item.category,
+            category=item.category or categories.get(item.source_id),
             rating=float(rating),
             signal=signal,
             created_at=datetime.now(timezone.utc),
         ),
     )
+
+
+def _rate_latest_episode(config, store: BriefingStore) -> None:
+    """Ask for a rating of each story of the latest episode that has none yet."""
+    episodes = store.list_episodes(config.id, limit=1)
+    if not episodes:
+        typer.echo("No episode yet. Run `nn brief run` first.")
+        raise typer.Exit(code=1)
+    rated = {r.item_key for r in store.list_ratings(config.id) if r.signal == "explicit"}
+    items = [
+        item
+        for item_id in json.loads(episodes[0]["item_ids"])
+        if (item := store.get_item(config.id, display_note_id(config.id, item_id))) and item.id not in rated
+    ]
+    typer.echo("Rate 1 (less like this) to 5 (more like this). Enter skips, q stops.")
+    count = 0
+    for number, item in enumerate(items, start=1):
+        typer.echo(f"\n{number}/{len(items)} {item.title} ({item.source_label})")
+        answer = _ask_rating()
+        if answer == "q":
+            break
+        if answer:
+            _add_rating(config, store, item, float(answer), "explicit")
+            count += 1
+    typer.echo(f"\n{count} {'story' if count == 1 else 'stories'} rated.")
+
+
+def _ask_rating() -> str:
+    while True:
+        answer = typer.prompt("Rating", default="", show_default=False).strip().lower()
+        if answer in {"", "q", "1", "2", "3", "4", "5"}:
+            return answer
+        typer.echo("Type a number from 1 to 5, Enter or q.")
+
+
+def _echo_learning_status(config, store: BriefingStore) -> None:
     total = len(store.list_ratings(config.id))
-    typer.echo(f"Recorded {signal} rating {rating:g} for '{item.title}'.")
     if not config.preference_learning_enabled:
         typer.echo(
             "Note: preference learning is OFF. Set preference_learning_enabled = true "

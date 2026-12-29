@@ -8,6 +8,7 @@ without network.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,3 +111,41 @@ def test_build_render_backend_selects_edge_vs_neuralnoise():
         build_render_backend(BriefingConfig(id="d", render_backend="neuralnoise")),
         NeuralNoiseRenderBackend,
     )
+
+
+def test_script_prompt_asks_for_plain_speech_and_real_quotes():
+    prompt = _build_script_prompt("BODY-TEXT", detailed=False)
+    assert "word for word" in prompt
+    assert "delve" in prompt
+
+
+def _backend_with_script_model(model: str) -> EdgeTTSRenderBackend:
+    config = BriefingConfig(id="daily")
+    config.models.script = model
+    return EdgeTTSRenderBackend(config)
+
+
+def test_edge_script_can_come_from_a_local_model(monkeypatch):
+    import any_llm
+
+    seen = {}
+
+    def completion(model, messages):
+        seen.update(model=model, prompt=messages[0]["content"])
+        message = SimpleNamespace(content=DIALOGUE)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setattr(any_llm, "completion", completion)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    backend = _backend_with_script_model("ollama:qwen3")
+
+    assert backend.validate() == []
+    assert backend._generate_script("BODY-TEXT") == DIALOGUE
+    assert seen["model"] == "ollama:qwen3"
+    assert "BODY-TEXT" in seen["prompt"]
+
+
+def test_edge_validate_names_the_key_of_the_script_models_provider(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    backend = _backend_with_script_model("anthropic:claude-sonnet-5-6")
+    assert backend.validate() == ["ANTHROPIC_API_KEY"]

@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import json
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import types
@@ -959,7 +960,9 @@ def test_transcribe_media_local_prefers_openai_whisper(monkeypatch, tmp_path: Pa
     def fake_run(cmd, **kwargs):
         used.append(cmd[0])
         if cmd[0] == "whisper":
-            (audio.parent / f"{audio.stem}.txt").write_text("openai transcript", encoding="utf-8")
+            (audio.parent / f"{audio.stem}.json").write_text(
+                json.dumps({"segments": [{"text": " openai transcript"}]}), encoding="utf-8"
+            )
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr("neuralnoise.briefing.ingest.subprocess.run", fake_run)
@@ -2721,6 +2724,9 @@ def test_briefing_schedule_command(tmp_path: Path):
 
     assert result.exit_code == 0
     assert "nn brief doctor" in result.stdout
+    assert str(Path.cwd()) in result.stdout
+    plist = plistlib.loads(result.stdout.split("launchd plist:\n")[1].encode())
+    assert " && uv run" in plist["ProgramArguments"][2]
     assert f"--studio-config {studio_config}" in result.stdout
     assert "nn brief run --render --render-profile hq" in result.stdout
     assert "<key>Hour</key>" in result.stdout
@@ -3012,3 +3018,77 @@ enabled = true
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["source_reports"][0]["source_id"] == "manual"
     assert "Ingest duration:" in result.stdout
+
+
+def _config_and_two_item_episode(tmp_path: Path):
+    config = load_config(_write_basic_config(tmp_path))
+    items = [
+        BriefingItem(id=f"i{n}", source_id="s", source_label="S", title=f"Story {n}", content="Body")
+        for n in (1, 2)
+    ]
+    return config, build_episode_plan(config, items)
+
+
+def test_a_digest_that_leaves_a_story_out_is_not_a_failed_run(tmp_path: Path):
+    from neuralnoise.briefing.audit import collect_episode_audit_row
+
+    config, episode = _config_and_two_item_episode(tmp_path)
+    episode_dir = write_episode_artifacts(config, episode)
+    script = episode_dir / "script.txt"
+    store = BriefingStore(config.database_path)
+    store.init()
+    store.save_episode(config.id, episode)
+
+    def status(text: str) -> tuple[bool, str, str]:
+        script.write_text(text, encoding="utf-8")
+        result = validate_rendered_script_citations(episode, script)
+        write_validation_report(result, episode_dir / "render_validation.json")
+        doctor = runner.invoke(
+            brief_app,
+            ["doctor", "--skip-ingest", "--config", str(tmp_path / "briefing.toml")],
+        )
+        latest = next(line for line in doctor.output.splitlines() if "Latest run" in line)
+        return result.ok, collect_episode_audit_row(episode_dir).status, latest
+
+    ok, audit, doctor = status("[HOST_A]: Story one. [S1]")
+    assert (ok, audit) == (True, "passed")
+    assert "(passed)" in doctor
+
+    ok, audit, doctor = status("[HOST_A]: Story one. [S1] An invented one. [S9]")
+    assert (ok, audit) == (False, "failed")
+    assert "(failed)" in doctor
+
+
+def test_doctor_warns_about_a_model_openai_is_shutting_down(tmp_path: Path):
+    config_path = _write_basic_config(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(text + '\n[briefing.models]\nscript = "gpt-4o"\n', encoding="utf-8")
+    result = runner.invoke(brief_app, ["doctor", "--skip-ingest", "--config", str(config_path)])
+    assert "gpt-4o stops working on January 14, 2027" in result.output
+
+
+def test_init_writes_a_config_that_loads_outside_the_project_folder(monkeypatch, tmp_path: Path):
+    # The built-in starter was not valid TOML; inside the repository the example file
+    # is copied instead, which hid it.
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(brief_app, ["init"])
+    assert result.exit_code == 0, result.output
+    config = load_config(tmp_path / "briefing.toml")
+    assert next(s for s in config.sources if s.id == "google-ai-news").query == (
+        '"AI agents" OR OpenAI OR Anthropic'
+    )
+
+
+def test_verify_audio_checks_the_latest_episode_by_default(monkeypatch, tmp_path: Path):
+    config_path = _write_basic_config(tmp_path)
+    episode_dir = tmp_path / "output" / "daily-1"
+    episode_dir.mkdir(parents=True)
+    (episode_dir / "script.txt").write_text("[HOST_A]: Good morning to you.", encoding="utf-8")
+    (episode_dir / "output.mp3").write_bytes(b"x")
+    monkeypatch.setattr("neuralnoise.briefing.cli._local_whisper_available", lambda: True)
+    monkeypatch.setattr(
+        "neuralnoise.briefing.cli._transcribe_media_local", lambda path: "Good morning to you."
+    )
+    result = runner.invoke(brief_app, ["verify-audio", "--config", str(config_path)])
+    assert result.exit_code == 0, result.output
+    assert "match=100.0%" in result.output

@@ -42,7 +42,8 @@ def write_citation_appendix(
         lines.extend(
             [
                 "Render validation: Failed",
-                f"Missing citation labels: {', '.join(f'[{label}]' for label in validation.missing_labels)}",
+                f"Missing citation labels: {', '.join(f'[{label}]' for label in validation.missing_labels) or 'None'}",
+                f"Unknown citation labels: {', '.join(f'[{label}]' for label in validation.invalid_labels) or 'None'}",
                 f"Present citation labels: {', '.join(f'[{label}]' for label in validation.present_labels) or 'None'}",
                 f"Unused citation labels: {', '.join(f'[{label}]' for label in validation.unused_labels) or 'None'}",
                 f"Saved note citations used: {', '.join(f'[{label}]' for label in validation.note_labels_used) or 'None'}",

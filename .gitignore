@@ -110,6 +110,8 @@ Thumbs.db
 .neuralnoise/
 briefing.toml
 briefing_sources/
+neuralnoise.json
+briefing_sources/
 chroma/
 data/
 output/
