@@ -81,7 +81,7 @@ def fake_whisper(
         audio.with_suffix(".json").write_text(json.dumps({"segments": segments}))
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(ingest.subprocess, "run", run)
+    monkeypatch.setattr("neuralnoise.briefing.ingest.subprocess.run", run)
     return command
 
 
@@ -120,8 +120,8 @@ def test_openai_transcription_uses_a_model_that_is_not_being_shut_down(
 ) -> None:
     used: list[str] = []
 
-    def create(model: str, file: Any) -> SimpleNamespace:
-        used.append(model)
+    def create(**request: Any) -> SimpleNamespace:
+        used.append(request["model"])
         return SimpleNamespace(text="Hello.")
 
     client = SimpleNamespace(

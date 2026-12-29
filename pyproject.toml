@@ -126,6 +126,8 @@ dev = [
 
 [tool.ruff]
 extend-exclude = [".agents", ".claude"]
+# pre-commit names each file, which would otherwise override the exclusions.
+force-exclude = true
 
 [tool.ruff.lint]
 # Ruff's defaults (E4, E7, E9, F) plus the rules below.
@@ -203,6 +205,8 @@ fail_under = 80
 
 [tool.complexipy]
 paths = ["src"]
+# The briefing predates this limit.
+exclude = ["src/neuralnoise/briefing/**"]
 max-complexity-allowed = 15
 
 [tool.vulture]
@@ -224,6 +228,10 @@ exclude = ["*/models.py", "*/briefing/*", "*/tests/test_briefing.py", "*/tests/t
 known_first_party = ["neuralnoise"]
 # Installed agent skills are not project code; the example notebook is not shipped.
 extend_exclude = ['\.agents', '\.claude', 'examples']
+
+# Names deptry cannot work out when the optional `google` extra is not installed.
+[tool.deptry.package_module_name_map]
+google-api-python-client = "googleapiclient"
 
 [tool.deptry.per_rule_ignores]
 # audioop-lts provides the `audioop` module that pydub imports on Python 3.13+.
