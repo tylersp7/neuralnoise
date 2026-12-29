@@ -119,11 +119,12 @@ def _saying(say: str) -> VideoScript:
     ("story", "say"),
     [
         ("The invoice is for $3,600,000.", "It is $3,600,000."),
-        ("It has 3,600 parts.", "It has 3600 parts."),
+        ("It has 3,600 parts.", "It has 3,600 parts."),
         ("The deal is worth $5 bn.", "It is worth $5bn."),
         ("The deal is worth $5bn.", "It is worth $5 bn, they say."),
         ("It grew 5 million.", "About 5 million more."),
-        ("40% is due.", "Now 40 percent is due."),
+        ("40% is due.", "Now 40% is due."),
+        ("40 per cent is due.", "Now 40 per cent is due."),
         ("Forty percent left.", "Forty percent of them left."),
         ("They can be fined $400 a day.", "The $400 fine is daily."),
         ("We had 14 complaints.", "The city counted 14 last year."),
@@ -165,6 +166,15 @@ def test_a_number_written_as_the_story_writes_it_passes(story: str, say: str) ->
         ("Dozens of people came.", "Hundreds of people came."),
         ("Forty people came.", "Forty percent of people came."),
         ("One person came.", "One percent of people came."),
+        ("One person came.", "One per cent of people came."),
+        ("Forty people came.", "Forty per cent of people came."),
+        ("They asked 40 people and 62 per cent agreed.", "Now 40 per cent agreed."),
+        ("They asked 40 people and 62% agreed.", "Now 40% agreed."),
+        ("They asked 40 people and 62% agreed.", "A 40-per-cent share agreed."),
+        ("Prices rose 40 per cent.", "It hit 40 people."),
+        ("Prices rose 40%.", "It hit 40 people."),
+        ("It costs 3,5 million.", "It costs 35 million."),
+        ("It is in rooms 5,6.", "It has 56 rooms."),
         ("40 people came.", "40 pct of people came."),
         ("Two crews and three hundred people.", "Two hundred crews."),
         ("A crew came.", "It is 40."),
@@ -174,6 +184,26 @@ def test_a_number_the_story_does_not_have_is_a_problem(story: str, say: str) -> 
     problems = find_problems(_saying(say), _item(story))
     assert len(problems) == 1
     assert "is not written that way in the story" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "'We lied to everyone.'",
+        "\u2018We don\u2019t care.\u2019",
+        "\u00abWe lied.\u00bb",
+        "\u201eWe lied.\u201c",
+        '"We lied to everyone.',
+    ],
+)
+def test_every_kind_of_quotation_mark_is_checked(quote: str) -> None:
+    problems = find_problems(_with_closing(f"The boss said, {quote}"), _item())
+    assert len(problems) == 1
+
+
+def test_an_apostrophe_is_not_a_quotation_mark() -> None:
+    say = "The crews' boss doesn't know the suppliers' names, and that's it."
+    assert find_problems(_with_closing(say), _item()) == []
 
 
 def test_numbers_on_screen_are_checked_too() -> None:

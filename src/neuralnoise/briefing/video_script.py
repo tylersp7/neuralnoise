@@ -159,14 +159,14 @@ _PART = "[\u00bc\u00bd\u00be\u2153\u2154]"
 _DIGITS = rf"[$\u20ac\u00a3\u00a5]?(?:(?:\d+(?:[.,]\d+)*|(?<!\d)\.\d+){_PART}?|{_PART})"
 _NUMBER_RE = re.compile(
     rf"(?P<number>(?:{_DIGITS}|{_NUMBER_WORD})(?:[\s-]+(?:and\s+)?(?:an?\s+)?{_NUMBER_WORD})*)"
-    r"(?=(?P<gap>[\s-]?)(?P<next>[^\W\d_]+)?)",
+    r"(?=(?P<gap>[\s-]?)(?P<next>%|[^\W\d_]+)?)",
     re.IGNORECASE,
 )
 # The word after a number can change how much it is ($5 bn, 60 mph, 5 crore). A short word
 # counts as part of the number unless it is one of these, so an unknown unit is refused.
 _SHORT_WORDS = set(
     "a all an and any are as at be but by can did do for had has he her his if in is it its "
-    "may new no not now of off on or our out per she so the to too up us was we who you".split()
+    "may new no not now of off on or our out she so the to too up us was we who you".split()
 )
 _LONG_UNITS = {"percent", "percentage", "crore", "lakh", "fold", *_NUMBER_WORDS}
 # A single quotation mark opens after a space and closes before one, so an apostrophe
@@ -184,9 +184,8 @@ def _plain(text: str) -> str:
 
 def _numbers(text: str) -> Iterator[tuple[str, tuple[str, str]]]:
     """Each number in a text: as written, and as the number and unit to compare."""
-    text = re.sub(r"\s?%|\bper cent\b", " percent", text, flags=re.IGNORECASE)
     for found in _NUMBER_RE.finditer(text):
-        number = re.sub(r"[\s-]+", " ", found["number"].lower().replace(",", ""))
+        number = re.sub(r"[\s-]+", " ", found["number"].lower())
         unit = (found["next"] or "").lower()
         ordinal = not found["gap"] and unit in {"st", "nd", "rd", "th"}
         ordinary = unit in _SHORT_WORDS or (len(unit) > 3 and unit not in _LONG_UNITS)

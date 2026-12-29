@@ -131,9 +131,9 @@ You get a 1080p `video.mp4` with captions and a `captions.srt`, in the episode's
 comparison and number). NeuralNoise then looks for each number and quote in the story, and
 stops if one isn't there, written the same way.
 
-That check has limits. A real number can still be used for the wrong thing, a quote can be cut
-short, and words such as "doubled" or "a third" aren't checked. Read the script and watch the
-video before you share it.
+That check has limits. A real number can still be used for the wrong thing ("5 gigawatts" for
+"5 megawatts"), a quote can be cut short, and words such as "doubled" or "a third" aren't
+checked. Read the script and watch the video before you share it.
 
 The story goes to your script model, and the spoken lines go to Microsoft's free Edge voice
 service. The page that draws the video loads its fonts from Google. Emails, calendar events and
