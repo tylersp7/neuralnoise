@@ -6,12 +6,12 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-from dotenv import find_dotenv, load_dotenv
 from pydub import AudioSegment
 from pydub.exceptions import CouldntDecodeError
 from tabulate import tabulate
 
 from neuralnoise.briefing.cli import app as brief_app
+from neuralnoise.env import load_env
 from neuralnoise.extract import extract_content
 from neuralnoise.models import AUDIO_FORMATS, AudioFormat, AudioSettings, StudioConfig
 from neuralnoise.studio import (
@@ -41,7 +41,7 @@ app = typer.Typer()
 app.add_typer(brief_app, name="brief")
 
 # The .env of the folder the command runs in (or of a folder above it).
-load_dotenv(find_dotenv(usecwd=True))
+load_env()
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
@@ -61,7 +61,9 @@ def _gather_content(inputs: list[str] | None, topic: str | None, config: Path) -
     return describe_media("\n\n".join(parts), config)
 
 
-def _studio_config(config: Path, audio: dict[str, Any]) -> StudioConfig:
+def _studio_config(
+    config: Path, audio: dict[str, Any], only_script: bool
+) -> StudioConfig:
     """The configuration at ``config``, with the ``audio`` options given on the
     command line in place of the ones of its audio section."""
     studio_config = StudioConfig.model_validate_json(config.read_text())
@@ -71,12 +73,14 @@ def _studio_config(config: Path, audio: dict[str, Any]) -> StudioConfig:
             {**current.model_dump(), **options}
         )
     # Before the content is extracted, like the music files below: a missing TTS
-    # extra would otherwise fail only after the web scraping and the LLM calls.
-    try:
-        check_providers(studio_config.speakers.values())
-    except TTSSetupError as error:
-        typer.secho(str(error), fg=typer.colors.RED)
-        raise typer.Exit(1) from error
+    # extra would otherwise fail only after the web scraping and the LLM calls. A
+    # script on its own needs no voices.
+    if not only_script:
+        try:
+            check_providers(studio_config.speakers.values())
+        except TTSSetupError as error:
+            typer.secho(str(error), fg=typer.colors.RED)
+            raise typer.Exit(1) from error
     if studio_config.audio:
         # Before the content is extracted: a missing music file would otherwise
         # fail only after the web scraping and the LLM calls.
@@ -177,6 +181,7 @@ def generate(  # noqa: PLR0913
             "outro_prompt": outro_prompt,
             "section_transition": section_transition,
         },
+        only_script,
     )
 
     typer.secho(f"Generating podcast episode {name}", fg=typer.colors.GREEN)

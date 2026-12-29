@@ -132,8 +132,8 @@ comparison and number). NeuralNoise then looks for each number and quote in the 
 stops if one isn't there, written the same way.
 
 That check has limits. A real number can still be used for the wrong thing ("5 gigawatts" for
-"5 megawatts"), a quote can be cut short, and words such as "doubled" or "a third" aren't
-checked. Read the script and watch the video before you share it.
+"5 megawatts"), a minus sign can be lost, a quote can be cut short, and words such as "doubled"
+or "a third" aren't checked. Read the script and watch the video before you share it.
 
 The story goes to your script model, and the spoken lines go to Microsoft's free Edge voice
 service. The page that draws the video loads its fonts from Google. Emails, calendar events and
