@@ -78,6 +78,7 @@ Put `uv run` in front of each one.
 | `nn brief doctor` | Check settings, keys and sources |
 | `nn brief source status` | Show which sources have gone quiet |
 | `nn brief history` | List recent briefings and whether they passed their checks |
+| `nn brief video` | List the latest stories, then make a one-minute video of the one you pick |
 | `nn brief verify-audio` | Transcribe the latest Edge-voice episode and look for missing words (needs Whisper) |
 | `nn brief feed`, then `nn brief serve` | Offer the episodes as a private podcast feed |
 | `nn brief schedule --hour 7` | Print a daily schedule for macOS |
@@ -114,6 +115,25 @@ model and voices. See [local voices](docs/studio.md#local-voices-kokoro-and-qwen
 **Privacy.** Your settings, database, episodes and `.env` stay on your computer and are
 ignored by git. Any step you leave online sends that text or audio to its provider, including
 email and calendar items if you turned those sources on.
+
+## Make a short video of one story
+
+```bash
+uv sync --extra edge --extra video
+uv run playwright install chromium       # once: the browser that draws the video
+uv run nn brief video                    # list the latest stories
+uv run nn brief video S2 --script-only   # write the script, so you can edit it
+uv run nn brief video S2                 # record the voice and draw the video
+```
+
+You get a 1080p `video.mp4` with captions and a `captions.srt`, in the episode's folder under
+`videos/`. The script model picks from five kinds of scene (headline, message, steps,
+comparison and number). NeuralNoise then checks every number and every quoted line against the
+story and stops if one doesn't match. It can't judge the rest of the wording, so read the
+script and watch the video before you share it.
+
+Emails, calendar events and tasks are refused. To show your website at the end, set
+`video_credit` under `[briefing]`.
 
 ## Make a podcast from an article
 

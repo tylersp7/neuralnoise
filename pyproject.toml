@@ -86,6 +86,11 @@ google = [
 edge = [
     "edge-tts>=7.0.0",
 ]
+# Draws the frames of `nn brief video` in a headless browser. Also needs `edge` and,
+# once, `uv run playwright install chromium`.
+video = [
+    "playwright>=1.59.0",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -98,6 +103,7 @@ packages = ["src/neuralnoise"]
 include = [
   "src/neuralnoise/**/*.py",
   "src/neuralnoise/prompts/**/*.xml",
+  "src/neuralnoise/briefing/video.html",
   "src/neuralnoise/default_config.json",
   "LICENSE",
   "README.md",

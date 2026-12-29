@@ -124,6 +124,8 @@ class BriefingConfig(BaseModel):
     notify_webhook_url_env: str | None = None
     notify_telegram_token_env: str | None = None
     notify_telegram_chat_id_env: str | None = None
+    # Shown at the end of `nn brief video`, under the source, e.g. your website.
+    video_credit: str = ""
     default_render_profile: RenderProfile = "balanced"
     media_transcription_provider: TranscriptionProvider = "auto"
     database_path: Path = Path(".neuralnoise/briefing.sqlite3")

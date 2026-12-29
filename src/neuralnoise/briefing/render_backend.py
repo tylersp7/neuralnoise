@@ -163,20 +163,24 @@ class EdgeTTSRenderBackend:
             detailed=self.config.detail_level == "detailed",
             style=self.config.narration_style,
         )
-        if _names_provider(model):
-            import any_llm
+        return complete_text(model, prompt)
 
-            completion = any_llm.completion(
-                model=model, messages=[{"role": "user", "content": prompt}]
-            )
-            text = completion.choices[0].message.content or ""
-            # Local reasoning models can think out loud before the script.
-            return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
-        from openai import OpenAI
+def complete_text(model: str, prompt: str) -> str:
+    """One answer from an OpenAI model, or from ``<provider>:<model>`` for any other."""
+    if _names_provider(model):
+        import any_llm
 
-        response = OpenAI().responses.create(model=model, input=prompt)
-        return response.output_text
+        completion = any_llm.completion(
+            model=model, messages=[{"role": "user", "content": prompt}]
+        )
+        text = completion.choices[0].message.content or ""
+        # Local reasoning models can think out loud before the answer.
+        return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+    from openai import OpenAI
+
+    return OpenAI().responses.create(model=model, input=prompt).output_text
 
 
 def _names_provider(model: str) -> bool:

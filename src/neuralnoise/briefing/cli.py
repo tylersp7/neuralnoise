@@ -7,7 +7,8 @@ import json
 import os
 import shlex
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from xml.sax.saxutils import escape
 
 import typer
@@ -39,7 +40,7 @@ from neuralnoise.briefing.ingest import (
     score_items,
     write_ingest_report,
 )
-from neuralnoise.briefing.blueprints import coverage_gaps
+from neuralnoise.briefing.blueprints import coverage_gaps, item_kind
 from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL, OPENAI_SHUTDOWNS, BriefingNote
 from neuralnoise.briefing.notify import BriefRunSummary, notify as send_notification
 from neuralnoise.briefing.render_verify import (
@@ -55,6 +56,7 @@ from neuralnoise.briefing.query import (
 )
 from neuralnoise.briefing.render_backend import (
     build_render_backend,
+    complete_text,
     load_studio_config,
     validate_studio_config_path,
 )
@@ -75,6 +77,8 @@ from neuralnoise.briefing.validation import (
     validate_rendered_script_citations,
     write_validation_report,
 )
+from neuralnoise.briefing.video_render import make_video
+from neuralnoise.briefing.video_script import read_video_script, stories_in, write_video_script
 
 app = typer.Typer(help="Build local personal audio briefings.")
 note_app = typer.Typer(help="Manage saved briefing notes.")
@@ -543,6 +547,122 @@ def verify_audio(
             typer.echo(f"  [{index}] {run}")
         raise typer.Exit(1)
     typer.secho("No dropped runs — audio matches the script.", fg=typer.colors.GREEN)
+
+
+@app.command()
+def video(
+    story: str | None = typer.Argument(
+        None, help="The story's label, such as S2. Leave it out to list the stories."
+    ),
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH, "--config", help="Path to the briefing TOML config."
+    ),
+    episode: str = typer.Option("latest", help="Episode dir under output_dir, or 'latest'."),
+    script_only: bool = typer.Option(
+        False, "--script-only", help="Write the script and stop, so you can edit it first."
+    ),
+    rewrite: bool = typer.Option(
+        False, "--rewrite", help="Write a new script, replacing the saved one."
+    ),
+):
+    """Make a short explainer video with captions from one story of an episode."""
+    config = load_config(config_path)
+    episode_dir = config.output_dir / episode
+    if episode == "latest":
+        episode_dir = latest_episode_dir(config.output_dir) or episode_dir
+    try:
+        stories = stories_in(episode_dir)
+    except ValueError as exc:
+        _stop(str(exc))
+
+    if story is None:
+        for label, item in stories.items():
+            typer.echo(f"{label:>4}  {item.title} ({item.source_label})")
+        typer.echo("\nPick one: nn brief video S1")
+        return
+    label = story.upper()
+    if label not in stories:
+        _stop(f"{episode_dir.name} has no story {label}. Run `nn brief video` to list them.")
+    item = stories[label]
+    privacy = _story_privacy(config, item)
+    if privacy == "private":
+        # A scam email would also become a video that repeats its request.
+        _stop(f"{label} comes from {item.source_label}. Videos are for stories you can share.")
+    if privacy == "unknown":
+        typer.secho(
+            f"{label} comes from {item.source_label}, which may be private. Check the video "
+            "before you share it.",
+            fg=typer.colors.YELLOW,
+        )
+
+    folder = episode_dir / "videos" / label
+    saved = folder / "video.json"
+    if saved.exists() and not rewrite:
+        script, problems = read_video_script(saved.read_text(encoding="utf-8"), item)
+    else:
+        model = config.model_for("script") or DEFAULT_TEXT_MODEL
+        typer.echo(f"Writing the script with {model} ...")
+        script, problems = write_video_script(item, lambda prompt: complete_text(model, prompt))
+        if script is not None:
+            folder.mkdir(parents=True, exist_ok=True)
+            saved.write_text(script.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    if script is None or problems:
+        for problem in problems:
+            typer.echo(f"- {problem}")
+        _stop(
+            f"Fix these in {saved} and run this again, or add --rewrite for a new script."
+            if saved.exists()
+            else "The model did not write a usable script. Run this again."
+        )
+    if script_only:
+        typer.secho(f"Wrote {saved}. Edit it, then run this without --script-only.", fg=typer.colors.GREEN)
+        return
+
+    typer.echo("Recording the voice. The free service can take a minute or more ...")
+    link = _short_link(item.url) if privacy == "public" else ""
+    try:
+        out = make_video(
+            script, folder, source=item.source_label, link=link, credit=config.video_credit,
+            progress=typer.echo,
+        )
+    except ImportError as exc:
+        _stop(f"Videos need two more packages: uv sync --extra edge --extra video ({exc})")
+    except RuntimeError as exc:
+        _stop(str(exc))
+    typer.secho(f"Wrote {out}", fg=typer.colors.GREEN)
+    typer.echo(
+        "Numbers and quoted lines match the story. Watch it before you share it: the rest "
+        "of the wording is not checked."
+    )
+
+
+def _story_privacy(config, item) -> Literal["public", "private", "unknown"]:
+    """Whether a story can go in a video, from the type of its source."""
+    types = {source.id: source.type for source in config.sources}
+    source_type, kind = types.get(item.source_id), item_kind(item)
+    if source_type in {"imap", "gmail", "google_calendar", "google_tasks"} or kind in {
+        "email", "calendar", "tasks",
+    }:
+        return "private"
+    if kind in {"news", "youtube"} or source_type in {
+        "rss", "google_news", "github_releases", "website", "youtube", "reddit", "hackernews",
+    }:
+        return "public"
+    return "unknown"
+
+
+def _short_link(url: str | None) -> str:
+    """A link short enough to read and type: no tracking, or only the site if it is long."""
+    parts = urlsplit(url or "")
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if not k.startswith("utm_")])
+    site = parts.netloc.removeprefix("www.")
+    link = f"{site}{parts.path}" + (f"?{query}" if query else "")
+    return link if len(link) <= 80 else site
+
+
+def _stop(message: str) -> NoReturn:
+    typer.secho(message, fg=typer.colors.RED)
+    raise typer.Exit(1)
 
 
 @app.command()

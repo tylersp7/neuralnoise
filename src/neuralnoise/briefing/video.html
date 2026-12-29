@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Story video</title>
+<!-- Every frame is drawn from the clock: window.setup(timeline), then window.seek(seconds).
+     Text from a story is only ever added as text, never as HTML. -->
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,500;9..40,700&family=Poppins:wght@400;500&display=block" rel="stylesheet">
+<style>
+:root{--back:#253551;--band:#182338;--paper:#fff;--ink:#1d2433;--mute:#566074;--soft:#dbe0ea;--gold:#f1d67c;--head:"DM Sans","Helvetica Neue",Arial,sans-serif;--body:Poppins,"Helvetica Neue",Arial,sans-serif}
+*{box-sizing:border-box;margin:0}
+body{width:1920px;height:1080px;overflow:hidden;background:var(--back);color:#fff;font:34px/1.4 var(--body);position:relative}
+section{position:absolute;left:150px;top:110px;width:1620px;height:760px;display:flex;flex-direction:column;justify-content:center;visibility:hidden;font-size:calc(34px*var(--k,1));overflow-wrap:break-word}
+section>*{flex:none}
+h1,h2,h3{font-family:var(--head);font-weight:700;letter-spacing:-.025em;line-height:1.08;text-wrap:balance}
+h1{font-size:3.5em}h2{font-size:2.15em}h3{font-size:1.42em;line-height:1.15}
+.soft{color:var(--soft)}.gold{color:var(--gold)}
+.sheet{background:var(--paper);color:var(--ink);border-radius:14px}
+.headline p{font-size:1.4em;margin-top:.75em;max-width:32em}
+.message{flex-direction:row;align-items:center;justify-content:flex-start;gap:60px}
+.message .sheet{width:1000px;padding:44px 52px 50px}
+.message .sheet h3{padding-bottom:.6em;border-bottom:2px solid #e3e6ed}
+.message .sheet p{font-size:1.12em;line-height:1.5;margin-top:.75em}
+.message ul{list-style:none;padding:0;width:560px}.message li+li{margin-top:1.3em}.message li p{color:var(--soft);margin-top:.25em}
+mark{color:inherit;background:linear-gradient(var(--gold),var(--gold)) no-repeat 0 0/calc(var(--w,0)*100%) 100%;border-radius:4px;padding:2px 4px;margin:0 -4px;-webkit-box-decoration-break:clone}
+.steps ol{list-style:none;padding:0;margin-top:1.6em}
+.steps li{display:grid;grid-template-columns:2.6em 1fr;align-items:start}.steps li+li{margin-top:1.25em}
+.steps i{font:700 2em/1 var(--head);color:var(--gold)}.steps li p{color:var(--soft);margin-top:.2em}
+.sides{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:1.5em}
+.sides .sheet{padding:56px;min-height:9em}.sides h3{font-size:1.75em}.sides p{color:var(--mute);font-size:1.12em;margin-top:.6em}
+.number b{font:700 8.2em/1 var(--head);letter-spacing:-.04em;color:var(--gold)}.number p{font-size:1.65em;margin-top:.5em;max-width:26em}
+.closing h1{font-size:4.6em}.closing footer{margin-top:2.6em;font-size:.94em;line-height:1.5;color:var(--soft)}
+#note{position:absolute;left:60px;top:36px;font-size:26px;color:#c3cbdb}
+#caps{position:absolute;inset:auto 0 0;height:170px;background:var(--band);display:grid;place-items:center;font-size:46px;font-weight:500;text-align:center;line-height:1.25;padding:0 140px}
+#caps s{text-decoration:none;color:#9fabc2}
+#bar{position:absolute;left:0;bottom:170px;height:6px;width:100%;background:#d3b351;transform-origin:left}
+</style>
+</head>
+<body>
+<div id="note"></div>
+<div id="bar"></div>
+<div id="caps"></div>
+<script>
+let T, shown = [], marks = [], moved = [];
+function el(tag, attrs, ...inside) {
+  const e = document.createElement(tag);
+  const {at, cls} = attrs || {};
+  if (cls) e.className = cls;
+  if (at !== undefined) { e.at = at; shown.push(e); }
+  e.append(...inside.filter(x => x !== '' && x != null));
+  return e;
+}
+const optional = (tag, attrs, text) => text ? el(tag, attrs, text) : '';
+const draw = {
+  headline: s => [el('h1', {}, s.title), optional('p', {cls: 'soft'}, s.detail)],
+  message: s => {
+    const lines = s.lines.map((line, i) => {
+      const point = s.points.find(p => p.line === i + 1);
+      const text = el(point ? 'mark' : 'span', {}, line);
+      if (point) marks.push([text, point.at]);
+      return el('p', {}, text);
+    });
+    const sheet = el('div', {cls: 'sheet'}, el('h3', {}, s.sender), ...lines);
+    // The message opens in the middle, then makes room for what to notice.
+    moved.push([sheet, s.points.length ? Math.min(...s.points.map(p => p.at)) - .55 : Infinity]);
+    return [sheet, el('ul', {}, ...s.points.map(p => el('li', {at: p.at}, el('h3', {}, p.label), optional('p', {}, p.detail))))];
+  },
+  steps: s => [el('h2', {}, s.heading), el('ol', {}, ...s.steps.map((p, i) =>
+    el('li', {at: p.at}, el('i', {}, String(i + 1)), el('div', {}, el('h3', {}, p.title), optional('p', {}, p.detail)))))],
+  compare: s => [el('h2', {}, s.heading), el('div', {cls: 'sides'}, ...[s.left, s.right].map(p =>
+    el('div', {cls: 'sheet', at: p.at}, el('h3', {}, p.title), optional('p', {}, p.detail))))],
+  number: s => [el('b', {}, s.value), el('p', {}, s.label)],
+  closing: s => {
+    const parts = s.takeaway.split(/(?<=[.!?]) /);
+    return [el('div', {}, ...parts.map((p, i) => el('h1', {cls: i && i === parts.length - 1 ? 'gold' : ''}, p))),
+      el('footer', {}, el('div', {}, 'Source: ' + s.source), optional('div', {}, s.link), optional('div', {}, s.credit))];
+  },
+};
+// The end of a scene's content, measured with every part in its final place.
+function fits(section) {
+  const box = section.getBoundingClientRect();
+  return section.scrollWidth <= section.clientWidth + 1 && [...section.querySelectorAll('*')].every(e => {
+    const r = e.getBoundingClientRect();
+    return r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && r.right <= box.right + 1;
+  });
+}
+window.setup = async timeline => {
+  T = timeline;
+  document.querySelector('#note').textContent = T.note;
+  for (const s of T.scenes) {
+    s.el = el('section', {cls: s.kind}, ...draw[s.kind](s));
+    document.body.insertBefore(s.el, document.querySelector('#bar'));
+  }
+  // Without a network the page falls back to the computer's own fonts.
+  await Promise.all(['700 50px "DM Sans"', '400 30px Poppins', '500 30px Poppins'].map(f => document.fonts.load(f).catch(() => 0)));
+  await document.fonts.ready;
+  const tooLong = [];
+  T.scenes.forEach((s, i) => {
+    for (const k of [1, .92, .85, .78, .7]) {
+      s.el.style.setProperty('--k', k);
+      if (fits(s.el)) return;
+    }
+    tooLong.push(i + 1);
+  });
+  return tooLong;
+};
+const ease = x => 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 3);
+const smooth = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
+window.seek = t => {
+  T.scenes.forEach((s, i) => {
+    // The first scene is already there, so the video's first frame is not empty.
+    const a = i ? ease((t - s.start) / .45) : 1, z = i < T.scenes.length - 1 ? 1 - smooth((t - s.end + .3) / .3) : 1;
+    s.el.style.opacity = Math.min(a, z);
+    s.el.style.visibility = a > 0 && z > 0 ? 'inherit' : 'hidden';
+  });
+  for (const e of shown) {
+    const a = ease((t - e.at) / .45);
+    e.style.opacity = a;
+    e.style.transform = `translateY(${(1 - a) * 22}px)`;
+  }
+  for (const [e, at] of marks) e.style.setProperty('--w', smooth((t - at) / .6));
+  for (const [e, at] of moved) e.style.transform = `translateX(${(1 - smooth((t - at) / .7)) * 310}px)`;
+  const c = T.captions.find(c => t >= c.start - .08 && t < c.end), line = el('div', {});
+  if (c) c.words.forEach(([at, w], i) => line.append(i ? ' ' : '', el(t >= at - .04 ? 'span' : 's', {}, w)));
+  document.querySelector('#caps').replaceChildren(line);
+  document.querySelector('#bar').style.transform = `scaleX(${t / T.length})`;
+};
+</script>
+</body>
+</html>
