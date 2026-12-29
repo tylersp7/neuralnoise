@@ -15,7 +15,7 @@ from xml.sax.saxutils import escape
 
 import typer
 
-from neuralnoise.briefing.articles import needs_article, read_articles
+from neuralnoise.briefing.articles import read_articles
 from neuralnoise.briefing.audit import (
     collect_history_row,
     latest_episode_dir,
@@ -503,26 +503,23 @@ def _notify_run(
 
 
 def _report_source_failures(report: IngestReport) -> list[str]:
-    """Say which sources failed. Stops only when none of them worked."""
-    failures = [
-        f"{source.source_id}: {source.error}" for source in report.source_reports if source.error
-    ]
+    """Say which sources failed. Stops when the others brought nothing either."""
+    failures = [source for source in report.source_reports if source.error]
     if failures:
-        typer.secho("Source failures: " + "; ".join(failures), fg=typer.colors.YELLOW)
-        if len(failures) == len(report.source_reports):
-            typer.secho("Every source failed, so there is nothing to brief.", fg=typer.colors.RED)
+        typer.secho(
+            "Source failures: "
+            + "; ".join(f"{source.source_id}: {source.error}" for source in failures),
+            fg=typer.colors.YELLOW,
+        )
+        if not any(source.item_count for source in report.source_reports):
+            typer.secho("No stories came in, so nothing was made.", fg=typer.colors.RED)
             raise typer.Exit(1)
-    return [f"Source failed: {failure}" for failure in failures]
+    # An error can hold a feed's private address, so notifications get only the name.
+    return [f"Source failed: {source.source_id}" for source in failures]
 
 
 def _expand_articles(config: BriefingConfig, items: list[BriefingItem]) -> list[BriefingItem]:
-    if not config.read_articles:
-        return items
-    expanded = read_articles(items, config)
-    read = sum(old.content != new.content for old, new in zip(items, expanded, strict=True))
-    if read or any(map(needs_article, items)):
-        typer.echo(f"Read {read} full article(s) behind the headlines")
-    return expanded
+    return read_articles(items, config, report=typer.echo) if config.read_articles else items
 
 
 def _record_episode(

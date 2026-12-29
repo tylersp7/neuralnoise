@@ -1,5 +1,6 @@
 """`nn brief run` and `nn brief audio` when a source or the voice service lets them down."""
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ from typer.testing import CliRunner, Result
 
 from neuralnoise.briefing.cli import app
 from neuralnoise.briefing.models import BriefingConfig, BriefingItem
+from neuralnoise.briefing.notify import BriefRunSummary
 
 DIALOGUE = "[HOST_A]: The council met. [S1]\n[HOST_B]: What did it decide?"
 NOTE_SOURCE = (
@@ -68,11 +70,36 @@ def test_a_source_that_fails_does_not_stop_the_briefing(service: Service) -> Non
     assert (episode() / "output.mp3").exists()
 
 
-def test_nothing_is_written_when_every_source_fails(service: Service) -> None:
-    result = nn("run --render", BROKEN_SOURCE)
+@pytest.mark.parametrize(
+    "other", ["", NOTE_SOURCE], ids=["on its own", "with an empty source"]
+)
+def test_nothing_is_made_when_no_stories_come_in(service: Service, other: str) -> None:
+    Path("note.md").unlink()
+    result = nn("run --render", BROKEN_SOURCE + other)
     assert result.exit_code == 1
-    assert "Every source failed" in result.output
-    assert service.scripts == 0
+    assert "No stories came in" in result.output
+    assert service.scripts == 0 and not Path("out").exists()
+
+
+def test_notifications_name_what_failed_without_its_address(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[BriefRunSummary] = []
+
+    def send(summary: BriefRunSummary, _: BriefingConfig) -> list[str]:
+        sent.append(summary)
+        return []
+
+    monkeypatch.setattr("neuralnoise.briefing.cli.send_notification", send)
+    nn(
+        "run --render",
+        NOTE_SOURCE + BROKEN_SOURCE + 'url = "http://127.0.0.1:9/f?token=PRIVATE"',
+    )
+    service.voice_works = False
+    nn("run --render")
+    assert [summary.status for summary in sent] == ["warning", "failed"]
+    assert "Source failed: gone" in sent[0].warnings
+    assert "PRIVATE" not in str(sent)
 
 
 def test_audio_finishes_an_episode_without_a_new_script(service: Service) -> None:
@@ -108,7 +135,7 @@ def test_articles_are_read_only_when_asked_for(
     service: Service, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def with_article(
-        items: list[BriefingItem], _: BriefingConfig
+        items: list[BriefingItem], _: BriefingConfig, **_options: object
     ) -> list[BriefingItem]:
         return [
             item.model_copy(update={"content": "The full article."}) for item in items
@@ -118,4 +145,8 @@ def test_articles_are_read_only_when_asked_for(
     assert "The full article." not in nn("run --dry-run").output
     result = nn("run --dry-run", settings="read_articles = true")
     assert "The full article." in result.output
-    assert "Read 1 full article(s)" in result.output
+    nn("run", settings="read_articles = true")
+    with sqlite3.connect("b.sqlite3") as saved:
+        assert saved.execute("SELECT content FROM items").fetchall() == [
+            ("The full article.",)
+        ]

@@ -125,9 +125,11 @@ read_articles = true
 It covers `rss`, `google_news` and `hackernews` sources, and only the stories picked for the
 episode. Pages are found and read with Firecrawl, which gets the headline and link;
 `FIRECRAWL_API_KEY` in `.env` raises its limits. An article is used only when its own headline
-matches the story. Otherwise the story keeps what the feed sent.
+matches the story, and Google News stories are searched for only among the past week's pages.
+Otherwise the story keeps what the feed sent.
 
-A source that does not answer is reported, and the briefing goes on without it.
+A source that does not answer is reported, and the briefing goes on without it. If no
+stories come in at all, it stops before writing a script.
 
 ## Build A Briefing Bundle
 

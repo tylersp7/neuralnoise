@@ -72,7 +72,7 @@ Put `uv run` in front of each one.
 | Command | What it does |
 | --- | --- |
 | `nn brief run --render` | Build today's briefing and read it aloud |
-| `nn brief audio` | Read the latest saved script aloud, or finish a recording that stopped |
+| `nn brief audio` | Read the latest script aloud with the Edge voices, or finish a recording that stopped |
 | `nn brief rate` | Rate the latest stories from 1 to 5, one by one |
 | `nn brief ask "question"` | Answer from your saved notes and stories |
 | `nn brief note add --title "..." "..."` | Save a note for the next briefing |
@@ -89,7 +89,8 @@ five stories. Recent ratings count more than old ones.
 
 Many news feeds send only headlines. With `read_articles = true` under `[briefing]`, which new
 setups have, the briefing looks for the full articles behind the stories it picked. It uses an
-article only when its headline matches the story, so some stories stay as headlines.
+article only when its headline matches the story, so some stories stay as headlines. Long articles
+are cut at 4,500 characters.
 
 The [briefing guide](docs/local-huxe-quickstart.md) covers every source, email and Google
 sign-in, narration styles, notifications and schedules.
@@ -172,6 +173,8 @@ See the [studio guide](docs/studio.md) for models, voices, music and editing the
   reminds you.
 - To get full articles, add `read_articles = true` under `[briefing]` in `briefing.toml`. Existing
   setups keep it off, because it uses an online service.
+- Feeds that send whole articles are now read in full, so your `include` and `exclude` words match
+  more of them.
 - Recordings without a transcript file are transcribed once more, because an earlier version
   could keep the words of an older recording.
 

@@ -49,7 +49,17 @@ def test_search_web_returns_web_results(monkeypatch: pytest.MonkeyPatch) -> None
         WebResult("https://a.com", "A", "About A"),
         WebResult("https://b.com", "", ""),
     ]
-    search.assert_awaited_once_with("rust", limit=3)
+    search.assert_awaited_once_with("rust", limit=3, tbs=None)
+
+
+def test_search_web_can_stay_within_the_past_week(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search = fake_firecrawl(
+        monkeypatch, "search", return_value=SimpleNamespace(web=None)
+    )
+    asyncio.run(extract.search_web("rust", past_week=True))
+    search.assert_awaited_once_with("rust", limit=5, tbs="qdr:w")
 
 
 def test_search_web_without_results(monkeypatch: pytest.MonkeyPatch) -> None:

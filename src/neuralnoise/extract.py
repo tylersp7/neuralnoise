@@ -92,10 +92,14 @@ class WebResult:
     description: str
 
 
-async def search_web(query: str, limit: int = 5) -> list[WebResult]:
+async def search_web(
+    query: str, limit: int = 5, *, past_week: bool = False
+) -> list[WebResult]:
     """Search the web with Firecrawl and return the top ``limit`` results."""
     try:
-        results = await AsyncFirecrawl().search(query, limit=limit)
+        results = await AsyncFirecrawl().search(
+            query, limit=limit, tbs="qdr:w" if past_week else None
+        )
     except FirecrawlError as error:
         raise ValueError(f"Could not search the web for {query!r}: {error}") from error
     return [

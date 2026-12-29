@@ -280,6 +280,26 @@ def test_an_unfinished_recording_continues_where_it_stopped(tmp_path: Path):
     assert not pieces.exists()
 
 
+def test_saved_parts_are_kept_per_voice_and_only_when_whole(tmp_path: Path):
+    text = "This sentence is comfortably longer than the size-check threshold."
+    whole = {"en-A": b"a" * 5000, "en-B": b"b" * 6000, "en-C": b"c"}  # C comes out cut short
+
+    def stop(segments: list[bytes]) -> bytes:
+        raise RuntimeError("stop before the parts are cleared")
+
+    with pytest.raises(RuntimeError, match="stop before"):
+        synthesize_script(
+            Script(lines=[ScriptLine(speaker=name, paragraph=text) for name in whole]),
+            {name: name for name in whole},
+            tmp_path / "e.mp3",
+            synth_fn=lambda text, voice: whole[voice],
+            combine_fn=stop,
+            pieces_dir=tmp_path / "voice",
+        )
+    kept = {part.read_bytes() for part in (tmp_path / "voice").iterdir()}
+    assert kept == {whole["en-A"], whole["en-B"]}
+
+
 def _two_lines() -> Script:
     return Script(
         lines=[
