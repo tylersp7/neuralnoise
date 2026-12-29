@@ -150,6 +150,31 @@ def test_generate_extracts_then_reuses_content(
 
 
 @pytest.mark.usefixtures("config_file")
+def test_generate_needs_the_voice_engine_only_to_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(speakers: Any) -> None:
+        raise tts.TTSSetupError("Install the kokoro extra")
+
+    generate = MagicMock()
+    monkeypatch.setattr(cli, "check_providers", missing)
+    monkeypatch.setattr(cli, "extract_content", lambda inputs: "content")
+    monkeypatch.setattr(cli, "describe_media", lambda content, config: content)
+    monkeypatch.setattr(cli, "generate_podcast_episode", generate)
+
+    script = runner.invoke(
+        cli.app, ["generate", "--name", "ep", "--only-script", "a.txt"]
+    )
+    assert script.exit_code == 0, script.output
+    generate.assert_called_once()
+
+    episode = runner.invoke(cli.app, ["generate", "--name", "ep", "a.txt"])
+    assert episode.exit_code == 1
+    assert "Install the kokoro extra" in episode.output
+    generate.assert_called_once()
+
+
+@pytest.mark.usefixtures("config_file")
 def test_generate_rejects_unknown_formats(monkeypatch: pytest.MonkeyPatch) -> None:
     generate = MagicMock()
     monkeypatch.setattr(cli, "generate_podcast_episode", generate)
