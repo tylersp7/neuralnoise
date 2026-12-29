@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from functools import partial
+import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import shlex
+import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
+from urllib.parse import parse_qsl, urlencode, urlsplit
+from xml.sax.saxutils import escape
 
 import typer
 
@@ -17,6 +22,7 @@ from neuralnoise.briefing.audit import (
     render_audit_index,
     render_history_index,
     render_audit_summary,
+    validation_ok,
 )
 from neuralnoise.briefing.config import (
     DEFAULT_CONFIG_PATH,
@@ -36,8 +42,8 @@ from neuralnoise.briefing.ingest import (
     score_items,
     write_ingest_report,
 )
-from neuralnoise.briefing.blueprints import coverage_gaps
-from neuralnoise.briefing.models import BriefingNote
+from neuralnoise.briefing.blueprints import coverage_gaps, item_kind
+from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL, OPENAI_SHUTDOWNS, BriefingNote
 from neuralnoise.briefing.notify import BriefRunSummary, notify as send_notification
 from neuralnoise.briefing.render_verify import (
     check_audio_completeness,
@@ -52,6 +58,8 @@ from neuralnoise.briefing.query import (
 )
 from neuralnoise.briefing.render_backend import (
     build_render_backend,
+    complete_text,
+    load_studio_config,
     validate_studio_config_path,
 )
 from neuralnoise.briefing.reporting import (
@@ -71,7 +79,8 @@ from neuralnoise.briefing.validation import (
     validate_rendered_script_citations,
     write_validation_report,
 )
-from neuralnoise.models import StudioConfig
+from neuralnoise.briefing.video_render import make_video
+from neuralnoise.briefing.video_script import read_video_script, stories_in, write_video_script
 
 app = typer.Typer(help="Build local personal audio briefings.")
 note_app = typer.Typer(help="Manage saved briefing notes.")
@@ -266,7 +275,7 @@ def run(
         help="Publish the local RSS feed after writing the briefing.",
     ),
     studio_config: Path = typer.Option(
-        Path("config/config_openai.json"),
+        Path("neuralnoise.json"),
         help="NeuralNoise studio config used for rendering.",
     ),
     render_profile: Literal["balanced", "fast", "hq"] | None = typer.Option(
@@ -276,7 +285,8 @@ def run(
     citation_strict: bool = typer.Option(
         False,
         "--citation-strict",
-        help="Fail the run when the rendered script drops required citation labels.",
+        help="Fail the run when the script cites an unknown source or, with the "
+        "neuralnoise backend, leaves one out.",
     ),
     verify_audio_strict: bool = typer.Option(
         False,
@@ -375,7 +385,11 @@ def run(
                         raise typer.Exit(1)
             typer.secho("Rendered briefing with edge-tts", fg=typer.colors.GREEN)
         elif render:
-            studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
+            try:
+                studio = load_studio_config(studio_config)
+            except ValueError as exc:
+                typer.secho(str(exc), fg=typer.colors.RED)
+                raise typer.Exit(1) from exc
             backend = build_render_backend(config)
             missing_render_envs = backend.validate(studio)
             if missing_render_envs:
@@ -420,9 +434,16 @@ def run(
             if validation.ok:
                 typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
             else:
+                problems = [
+                    f"{problem}: " + ", ".join(f"[{label}]" for label in labels)
+                    for problem, labels in (
+                        ("cites unknown sources", validation.invalid_labels),
+                        ("is missing citation labels", validation.missing_labels),
+                    )
+                    if labels
+                ]
                 typer.secho(
-                    "Rendered script is missing citation labels: "
-                    + ", ".join(f"[{label}]" for label in validation.missing_labels),
+                    "Rendered script " + "; ".join(problems),
                     fg=typer.colors.YELLOW if not citation_strict else typer.colors.RED,
                 )
                 if citation_strict:
@@ -497,7 +518,9 @@ def verify_audio(
     diff it against the script to surface any narration the TTS dropped (the
     2026-06-24 post-mortem, packaged — cron it weekly)."""
     config = load_config(config_path)
-    episode_dir = config.output_dir / ("latest" if episode == "latest" else episode)
+    episode_dir = config.output_dir / episode
+    if episode == "latest":
+        episode_dir = latest_episode_dir(config.output_dir) or episode_dir
     script_path = episode_dir / "script.txt"
     audio_path = episode_dir / "output.mp3"
     for label, path in (("audio", audio_path), ("script", script_path)):
@@ -526,6 +549,138 @@ def verify_audio(
             typer.echo(f"  [{index}] {run}")
         raise typer.Exit(1)
     typer.secho("No dropped runs — audio matches the script.", fg=typer.colors.GREEN)
+
+
+@app.command()
+def video(
+    story: str | None = typer.Argument(
+        None, help="The story's label, such as S2. Leave it out to list the stories."
+    ),
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH, "--config", help="Path to the briefing TOML config."
+    ),
+    episode: str = typer.Option("latest", help="Episode dir under output_dir, or 'latest'."),
+    script_only: bool = typer.Option(
+        False, "--script-only", help="Write the script and stop, so you can edit it first."
+    ),
+    rewrite: bool = typer.Option(
+        False, "--rewrite", help="Write a new script, replacing the saved one."
+    ),
+):
+    """Make a short explainer video with captions from one story of an episode."""
+    config = load_config(config_path)
+    episode_dir = config.output_dir / episode
+    if episode == "latest":
+        episode_dir = latest_episode_dir(config.output_dir) or episode_dir
+    try:
+        stories = stories_in(episode_dir)
+    except ValueError as exc:
+        _stop(str(exc))
+
+    if story is None:
+        for label, item in stories.items():
+            typer.echo(f"{label:>4}  {item.title} ({item.source_label})")
+        typer.echo("\nPick one: nn brief video S1")
+        return
+    label = story.upper()
+    if label not in stories:
+        _stop(f"{episode_dir.name} has no story {label}. Run `nn brief video` to list them.")
+    item = stories[label]
+    privacy = _story_privacy(config, item)
+    if privacy == "private":
+        # A scam email would also become a video that repeats its request.
+        _stop(f"{label} comes from {item.source_label}. Videos are for stories you can share.")
+    if privacy == "unknown":
+        typer.secho(
+            f"{label} comes from {item.source_label}, which may be private. Check the video "
+            "before you share it.",
+            fg=typer.colors.YELLOW,
+        )
+
+    # Named after the story too: a rebuilt episode can give its label to another one.
+    story_id = hashlib.sha256(f"{item.source_id} {item.id}".encode()).hexdigest()[:8]
+    folder = episode_dir / "videos" / f"{label}-{story_id}"
+    saved = folder / "video.json"
+    reused = saved.exists() and not rewrite
+    if reused:
+        script, problems = read_video_script(saved.read_text(encoding="utf-8"), item)
+    else:
+        model = config.model_for("script") or DEFAULT_TEXT_MODEL
+        typer.echo(f"Writing the script with {model} ...")
+        try:
+            script, problems = write_video_script(
+                item, lambda prompt: complete_text(model, prompt)
+            )
+        except Exception as exc:  # a missing key, no network, an unknown model
+            _stop(f"{model} did not answer: {exc}")
+        if script is not None:
+            # The newest folder is the latest episode, so leave this one's date alone.
+            before = episode_dir.stat()
+            folder.mkdir(parents=True, exist_ok=True)
+            os.utime(episode_dir, ns=(before.st_atime_ns, before.st_mtime_ns))
+            saved.write_text(script.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    if script is None or problems:
+        for problem in problems:
+            typer.echo(f"- {problem}")
+        _stop(
+            f"Fix these in {saved} and run this again, or add --rewrite for a new script."
+            if reused or script is not None
+            else "The model did not write a usable script. Run this again."
+        )
+    if script_only:
+        typer.secho(f"Wrote {saved}. Edit it, then run this without --script-only.", fg=typer.colors.GREEN)
+        return
+
+    typer.echo("Recording the voice. The free service can take a minute or more ...")
+    link = _short_link(item.url) if privacy == "public" else ""
+    try:
+        out = make_video(
+            script, folder, source=item.source_label, link=link, credit=config.video_credit,
+            progress=typer.echo,
+        )
+    except ImportError as exc:
+        _stop(f"Videos need two more packages: uv sync --extra edge --extra video ({exc})")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        _stop(f"The video was not made: {exc}")
+    typer.secho(f"Wrote {out}", fg=typer.colors.GREEN)
+    typer.echo(
+        "Its numbers and quotes are in the story. Watch it before you share it: the rest of "
+        "the wording is not checked."
+    )
+
+
+def _story_privacy(config, item) -> Literal["public", "private", "unknown"]:
+    """Whether a story can go in a video, from the type of its source."""
+    types = {source.id: source.type for source in config.sources}
+    source_type, kind = types.get(item.source_id), item_kind(item)
+    if source_type is None:
+        # A saved note, or a source that left the config, so nothing says what it was.
+        return "unknown" if item.source_id == "note" else "private"
+    if (item.url or "").startswith("mailto:"):
+        return "private"
+    if source_type in {"imap", "gmail", "google_calendar", "google_tasks"} or kind in {
+        "email", "calendar", "tasks",
+    }:
+        return "private"
+    if kind in {"news", "youtube"} or source_type in {
+        "rss", "google_news", "github_releases", "website", "youtube", "reddit", "hackernews",
+    }:
+        return "public"
+    return "unknown"
+
+
+def _short_link(url: str | None) -> str:
+    """A link short enough to read and type: no tracking, or only the site if it is long."""
+    parts = urlsplit(url or "")
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if not k.startswith("utm_")])
+    site = parts.netloc.removeprefix("www.")
+    link = f"{site}{parts.path}" + (f"?{query}" if query else "")
+    return link if len(link) <= 80 else site
+
+
+def _stop(message: str) -> NoReturn:
+    typer.secho(message, fg=typer.colors.RED)
+    raise typer.Exit(1)
 
 
 @app.command()
@@ -626,7 +781,7 @@ def doctor(
         help="Skip live source ingest checks.",
     ),
     studio_config: Path = typer.Option(
-        Path("config/config_openai.json"),
+        Path("neuralnoise.json"),
         help="Studio config used for render preflight checks.",
     ),
 ):
@@ -712,6 +867,13 @@ def doctor(
             "missing — download a ggml .bin and set WHISPER_CPP_MODEL, or install openai-whisper."
         )
 
+    script_model = (config.model_for("script") or "").removeprefix("openai:")
+    if script_model in OPENAI_SHUTDOWNS:
+        lines.append(
+            f"- Script model: {script_model} stops working on {OPENAI_SHUTDOWNS[script_model]}. "
+            f'Set script = "{DEFAULT_TEXT_MODEL}" under [briefing.models].'
+        )
+
     backend = build_render_backend(config)
     if config.render_backend == "edge":
         # edge-tts is keyless and ignores the studio config; only the
@@ -725,8 +887,11 @@ def doctor(
     else:
         studio_config_issues = validate_studio_config_path(studio_config)
         if studio_config.exists():
-            studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
-            studio_missing_envs = backend.validate(studio)
+            try:
+                studio_missing_envs = backend.validate(load_studio_config(studio_config))
+            except ValueError as exc:
+                studio_missing_envs = []
+                studio_config_issues.append(str(exc))
             if studio_missing_envs:
                 studio_config_issues.append(
                     "missing render credentials: " + ", ".join(sorted(set(studio_missing_envs)))
@@ -758,7 +923,9 @@ def doctor(
         validation_path = config.output_dir / latest_name / "render_validation.json"
         if validation_path.exists():
             validation = json.loads(validation_path.read_text(encoding="utf-8"))
-            latest_status = "passed" if not validation.get("missing_labels") else "failed"
+            latest_status = (
+                "passed" if validation_ok(validation, validation_path.parent) else "failed"
+            )
         else:
             latest_status = "no-validation"
         lines.append(f"- Latest run: {latest_name} ({latest_status})")
@@ -786,17 +953,18 @@ def schedule(
         help="Override render profile in the generated command.",
     ),
     studio_config: Path = typer.Option(
-        Path("config/config_openai.json"),
+        Path("neuralnoise.json"),
         help="Studio config path for the generated scheduled command.",
     ),
 ):
     """Print a launchd plist snippet and command for scheduled runs."""
     config = load_config(config_path)
     profile = render_profile or config.default_render_profile
+    configs = shlex.join(["--config", str(config_path), "--studio-config", str(studio_config)])
     run_cmd = (
-        f"cd ~/DevVault/neuralnoise && "
-        f"uv run --no-sync --no-dev nn brief doctor --config {config_path} --studio-config {studio_config} && "
-        f"uv run --no-sync --no-dev nn brief run --render --render-profile {profile} --config {config_path} --studio-config {studio_config}"
+        f"cd {shlex.quote(str(Path.cwd()))} && "
+        f"uv run --no-sync --no-dev nn brief doctor {configs} && "
+        f"uv run --no-sync --no-dev nn brief run --render --render-profile {profile} {configs}"
     )
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -808,7 +976,7 @@ def schedule(
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>{run_cmd}</string>
+    <string>{escape(run_cmd)}</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>
@@ -840,7 +1008,7 @@ def ask(
     ),
     limit: int = typer.Option(6, help="Maximum notes/items to retrieve."),
     item_limit: int = typer.Option(250, help="Maximum stored items to search."),
-    model: str = typer.Option("gpt-4o-mini", help="OpenAI model for synthesis."),
+    model: str = typer.Option(DEFAULT_TEXT_MODEL, help="OpenAI model for synthesis."),
     no_llm: bool = typer.Option(
         False,
         "--no-llm",
@@ -1082,8 +1250,12 @@ def note_show(
 
 @app.command()
 def rate(
-    item_id: str = typer.Argument(..., help="Item id (as shown in the episode manifest/content)."),
-    rating: float = typer.Argument(..., help="Star rating 1-5 (5 = more like this)."),
+    item_id: str | None = typer.Argument(
+        None,
+        help="Item id (as shown in the episode manifest/content). Leave it out to go "
+        "through the latest episode's stories one by one.",
+    ),
+    rating: float | None = typer.Argument(None, help="Star rating 1-5 (5 = more like this)."),
     config_path: Path = typer.Option(
         DEFAULT_CONFIG_PATH, "--config", help="Path to the briefing TOML config."
     ),
@@ -1092,17 +1264,26 @@ def rate(
         help="Rating signal: explicit | read | skip | replay | save | dismiss.",
     ),
 ):
-    """Record a preference rating for an item to train the ranker.
+    """Rate stories so the next briefings bring more of what you like.
 
+    With no arguments it asks about each story of the latest episode.
     Ratings feed the preference-learning ranker (enable it with
     `preference_learning_enabled = true` in the config).
     """
-    if signal == "explicit" and not (1.0 <= rating <= 5.0):
-        raise typer.BadParameter("Explicit rating must be between 1 and 5.")
+    if item_id is not None:
+        if rating is None:
+            raise typer.BadParameter("Add a rating from 1 to 5 after the item id.")
+        if signal == "explicit" and not (1.0 <= rating <= 5.0):
+            raise typer.BadParameter("Explicit rating must be between 1 and 5.")
 
     config = load_config(config_path)
     store = BriefingStore(config.database_path)
     store.init()
+
+    if item_id is None:
+        _rate_latest_episode(config, store)
+        _echo_learning_status(config, store)
+        return
 
     item = store.get_item(config.id, item_id)
     if item is None:
@@ -1112,20 +1293,63 @@ def rate(
         )
         raise typer.Exit(code=1)
 
+    _add_rating(config, store, item, rating, signal)
+    typer.echo(f"Recorded {signal} rating {rating:g} for '{item.title}'.")
+    _echo_learning_status(config, store)
+
+
+def _add_rating(config, store: BriefingStore, item, rating: float, signal: str) -> None:
+    # Saved items do not keep their category, so take it from the source.
+    categories = {source.id: source.category for source in config.sources}
     store.add_rating(
         config.id,
         Rating(
             item_key=item.id,
             title=item.title,
             source_id=item.source_id,
-            category=item.category,
+            category=item.category or categories.get(item.source_id),
             rating=float(rating),
             signal=signal,
             created_at=datetime.now(timezone.utc),
         ),
     )
+
+
+def _rate_latest_episode(config, store: BriefingStore) -> None:
+    """Ask for a rating of each story of the latest episode that has none yet."""
+    episodes = store.list_episodes(config.id, limit=1)
+    if not episodes:
+        typer.echo("No episode yet. Run `nn brief run` first.")
+        raise typer.Exit(code=1)
+    rated = {r.item_key for r in store.list_ratings(config.id) if r.signal == "explicit"}
+    items = [
+        item
+        for item_id in json.loads(episodes[0]["item_ids"])
+        if (item := store.get_item(config.id, display_note_id(config.id, item_id))) and item.id not in rated
+    ]
+    typer.echo("Rate 1 (less like this) to 5 (more like this). Enter skips, q stops.")
+    count = 0
+    for number, item in enumerate(items, start=1):
+        typer.echo(f"\n{number}/{len(items)} {item.title} ({item.source_label})")
+        answer = _ask_rating()
+        if answer == "q":
+            break
+        if answer:
+            _add_rating(config, store, item, float(answer), "explicit")
+            count += 1
+    typer.echo(f"\n{count} {'story' if count == 1 else 'stories'} rated.")
+
+
+def _ask_rating() -> str:
+    while True:
+        answer = typer.prompt("Rating", default="", show_default=False).strip().lower()
+        if answer in {"", "q", "1", "2", "3", "4", "5"}:
+            return answer
+        typer.echo("Type a number from 1 to 5, Enter or q.")
+
+
+def _echo_learning_status(config, store: BriefingStore) -> None:
     total = len(store.list_ratings(config.id))
-    typer.echo(f"Recorded {signal} rating {rating:g} for '{item.title}'.")
     if not config.preference_learning_enabled:
         typer.echo(
             "Note: preference learning is OFF. Set preference_learning_enabled = true "

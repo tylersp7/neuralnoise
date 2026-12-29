@@ -1,65 +1,97 @@
+from collections.abc import Callable
 from typing import Any
 
-from autogen import AssistantAgent, SwarmResult
+from ag2 import Agent
+from ag2.config import ModelConfig
+from ag2.network import ChannelInject, ChannelStateInject, Handoff
 
-from neuralnoise.models import SharedContext
+from neuralnoise.studio.agents.state import (
+    PLANNER,
+    POST_PRODUCER,
+    SCRIPT_GENERATOR,
+    SPONSOR,
+    render,
+    save,
+    shared_context,
+)
 
 
-def create_planner_agent(system_msg: str, llm_config: dict) -> AssistantAgent:
-    """Create and return a PlannerAgent that generates a sections plan based on
-    content analysis."""
+async def _move_to_section(
+    section_index: int, state: ChannelStateInject, channel: ChannelInject
+) -> None:
+    context = shared_context(state)
+    context.current_section_index = section_index
+    await save(channel, context, "current_section_index")
 
-    def generate_execution_plan(
-        execution_plans: str,
-        context_variables: dict[str, Any],
-    ) -> SwarmResult:
-        """Generate an execution plan for the complete podcast after a complete
-        analysis of the podcast was done."""
-        shared_state = SharedContext.model_validate(context_variables)
 
-        shared_state.execution_plans = execution_plans
+def create_planner_agent(
+    system_prompt: str, config: ModelConfig, sponsor_break: bool = False
+) -> Agent[Any]:
+    """Create the agent that plans the sections and decides when the script is
+    complete. With ``sponsor_break``, it can also ask the SponsorAgent for an ad
+    read."""
 
-        return SwarmResult(
-            values=execution_plans,
-            agent="ScriptGeneratorAgent",
-            context_variables=shared_state.model_dump(),
+    def prompt(state: ChannelStateInject) -> str:
+        context = shared_context(state)
+        return render(
+            system_prompt,
+            {
+                "content-analysis": context.content_analysis,
+                "execution-plan": context.execution_plans,
+                "current-section-index": str(context.current_section_index),
+                "written-sections": {
+                    index: script.section_title
+                    for index, script in sorted(context.section_scripts.items())
+                },
+            },
         )
 
-    def update_current_section_index(
-        section_index: int,
-        context_variables: dict[str, Any],
-    ) -> SwarmResult:
-        """Update the current section index in the shared context to go to next
-        section."""
-        shared_state = SharedContext.model_validate(context_variables)
-        shared_state.current_section_index = section_index
+    async def generate_execution_plan(
+        execution_plans: str, state: ChannelStateInject, channel: ChannelInject
+    ) -> Handoff:
+        """Save the execution plan for the complete podcast, after the content
+        analysis, and hand over to the ScriptGeneratorAgent."""
+        context = shared_context(state)
+        context.execution_plans = execution_plans
+        await save(channel, context, "execution_plans")
+        return Handoff(target=SCRIPT_GENERATOR, reason=execution_plans)
 
-        return SwarmResult(
-            values="Execute the plan and generate the next section of the podcast script.",
-            agent="ScriptGeneratorAgent",
-            context_variables=shared_state.model_dump(),
+    async def update_current_section_index(
+        section_index: int, state: ChannelStateInject, channel: ChannelInject
+    ) -> Handoff:
+        """Move to the next section of the plan and ask the ScriptGeneratorAgent to
+        write it."""
+        await _move_to_section(section_index, state, channel)
+        return Handoff(
+            target=SCRIPT_GENERATOR,
+            reason=f"Execute the plan and write section {section_index}.",
         )
 
-    def wrap_up_podcast(
-        context_variables: dict[str, Any],
-    ) -> SwarmResult:
-        """Wrap up the podcast and save the final script if you're done or created a conclusion section."""
-        shared_state = SharedContext.model_validate(context_variables)
-
-        return SwarmResult(
-            values="Terminate the process and wrap up the podcast.",
-            context_variables=shared_state.model_dump(),
+    async def request_sponsor_break(
+        section_index: int, state: ChannelStateInject, channel: ChannelInject
+    ) -> Handoff:
+        """Move to the sponsor break section of the plan and ask the SponsorAgent
+        to write the ad read."""
+        await _move_to_section(section_index, state, channel)
+        return Handoff(
+            target=SPONSOR,
+            reason=f"Write the sponsor break as section {section_index}.",
         )
 
-    agent = AssistantAgent(
-        name="PlannerAgent",
-        system_message=system_msg,
-        llm_config=llm_config,
-        functions=[
-            generate_execution_plan,
-            update_current_section_index,
-            wrap_up_podcast,
-        ],
-    )
+    def wrap_up_podcast() -> Handoff:
+        """Finish the script once every section of the plan is written and
+        approved, including a conclusion section, and hand it to the
+        PostProducerAgent."""
+        return Handoff(
+            target=POST_PRODUCER,
+            reason="The script is complete. Write the show notes.",
+        )
 
-    return agent
+    tools: list[Callable[..., Any]] = [
+        generate_execution_plan,
+        update_current_section_index,
+        wrap_up_podcast,
+    ]
+    if sponsor_break:
+        tools.append(request_sponsor_break)
+    return Agent(PLANNER, prompt, config=config, tools=tools)

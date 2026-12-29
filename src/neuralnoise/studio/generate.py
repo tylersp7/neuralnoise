@@ -1,12 +1,12 @@
 import json
 import logging
 from pathlib import Path
-from typing import Literal
 
 from pydub import AudioSegment
 
-from neuralnoise.models import StudioConfig
-from neuralnoise.studio import PodcastStudio
+from neuralnoise.models import AudioFormat, ShowNotes, StudioConfig
+from neuralnoise.studio.studio import PodcastStudio, load_config
+from neuralnoise.studio.tags import tag_mp3
 
 logger = logging.getLogger(__name__)
 
@@ -14,38 +14,25 @@ logger = logging.getLogger(__name__)
 def generate_podcast_episode(
     name: str,
     content: str,
-    config: StudioConfig | None = None,
-    config_path: str | Path | None = None,
-    format: Literal["wav", "mp3", "ogg"] = "wav",
+    config: StudioConfig | str | Path,
+    format: AudioFormat = "wav",
     only_script: bool = False,
-    render_profile: Literal["balanced", "fast", "hq"] = "balanced",
 ) -> AudioSegment | None:
     """Generate a podcast episode from a given content.
 
     Args:
         name: Name of the podcast episode.
         content: Content to generate the podcast episode from.
-        config: Studio configuration (optional).
-        config_path: Path to the studio configuration file (optional).
-        format: Format of the podcast episode.
+        config: Studio configuration, or the path to a JSON configuration file.
+        format: Format of the podcast episode. An MP3 also gets the show notes
+            (title, description and chapters) as ID3 tags.
         only_script: Whether to only generate the script and not the podcast.
     """
     # Create output directory
     output_dir = Path("output") / name
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load configuration
-    if config_path:
-        logger.info("🔧  Loading configuration from %s", config_path)
-        with open(config_path, "r") as f:
-            config = StudioConfig.model_validate_json(f.read())
-
-    if not config:
-        raise ValueError("No studio configuration provided")
-
-    config = _apply_render_profile(config, render_profile)
-
-    studio = PodcastStudio(work_dir=output_dir, config=config)
+    studio = PodcastStudio(work_dir=output_dir, config=load_config(config))
 
     # Generate the script
     script_path = output_dir / "script.json"
@@ -58,37 +45,25 @@ def generate_podcast_episode(
         script = studio.generate_script(content)
 
         script_path.write_text(json.dumps(script, ensure_ascii=False))
+        if script.get("show_notes"):
+            notes = ShowNotes.model_validate(script["show_notes"])
+            (output_dir / "show_notes.md").write_text(notes.to_markdown())
 
     if only_script:
         return None
 
     # Generate audio segments and create the podcast
     logger.info("🎙️  Recording podcast episode")
-    podcast = studio.generate_podcast_from_script(script)
+    podcast, chapter_lengths = studio.mix(studio.record_sections(script))
 
     # Export podcast
     podcast_filepath = output_dir / f"output.{format}"
     logger.info("️💾  Exporting podcast to %s", podcast_filepath)
     podcast.export(podcast_filepath, format=format)
+    if format == "mp3" and script.get("show_notes"):
+        notes = ShowNotes.model_validate(script["show_notes"])
+        tag_mp3(podcast_filepath, notes, chapter_lengths)
 
     logger.info("✅  Podcast generation complete")
 
     return podcast
-
-
-def _apply_render_profile(
-    config: StudioConfig,
-    render_profile: Literal["balanced", "fast", "hq"],
-) -> StudioConfig:
-    if render_profile == "balanced":
-        return config
-
-    speakers = {}
-    for speaker_id, speaker in config.speakers.items():
-        settings = speaker.settings
-        if settings.provider == "openai":
-            voice_model = "tts-1" if render_profile == "fast" else "tts-1-hd"
-            settings = settings.model_copy(update={"voice_model": voice_model})
-        speakers[speaker_id] = speaker.model_copy(update={"settings": settings})
-
-    return config.model_copy(update={"speakers": speakers})

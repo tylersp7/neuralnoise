@@ -19,10 +19,12 @@ class CitationValidationResult(BaseModel):
     item_labels_used: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     segment_count: int = 0
+    # A spoken digest covers a selection, so leaving a source out is not a failure there.
+    coverage_required: bool = True
 
     @property
     def ok(self) -> bool:
-        return not self.missing_labels
+        return not self.invalid_labels and not (self.coverage_required and self.missing_labels)
 
 
 def validate_rendered_script_citations(
@@ -63,6 +65,7 @@ def validate_rendered_script_citations(
         item_labels_used=item_labels_used,
         warnings=warnings,
         segment_count=len(segments),
+        coverage_required=script_path.suffix == ".json",
     )
 
 

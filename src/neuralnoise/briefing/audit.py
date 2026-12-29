@@ -113,7 +113,7 @@ def render_audit_summary(episode_dir: Path) -> str:
 
     lines.extend(
         [
-            f"Render validation: {'Passed' if not missing else 'Failed'}",
+            f"Render validation: {'Passed' if validation_ok(validation, episode_dir) else 'Failed'}",
             f"Present labels: {', '.join(f'[{label}]' for label in present) or 'None'}",
             f"Missing labels: {', '.join(f'[{label}]' for label in missing) or 'None'}",
             f"Unused labels: {', '.join(f'[{label}]' for label in unused) or 'None'}",
@@ -126,6 +126,17 @@ def render_audit_summary(episode_dir: Path) -> str:
         for warning in warnings:
             lines.append(f"- {warning}")
     return "\n".join(lines)
+
+
+def validation_ok(validation: dict, episode_dir: Path) -> bool:
+    """Whether a saved render_validation.json passed. Reports from before
+    ``coverage_required`` are digests when the episode has a plain-text script."""
+    coverage_required = validation.get(
+        "coverage_required", not (episode_dir / "script.txt").exists()
+    )
+    return not validation.get("invalid_labels") and not (
+        coverage_required and validation.get("missing_labels")
+    )
 
 
 def collect_episode_audit_row(episode_dir: Path) -> EpisodeAuditRow:
@@ -172,7 +183,7 @@ def collect_episode_audit_row(episode_dir: Path) -> EpisodeAuditRow:
     return EpisodeAuditRow(
         episode=episode_dir.name,
         title=str(manifest.get("title", "Unknown")),
-        status="passed" if not missing else "failed",
+        status="passed" if validation_ok(validation, episode_dir) else "failed",
         citations=len(citations),
         notes=len(note_citations),
         items=len(item_citations),

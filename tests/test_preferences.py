@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from neuralnoise.briefing.models import BriefingItem
+from neuralnoise.briefing.planner import build_episode_plan
 from neuralnoise.briefing.preferences import (
     Rating,
     apply_preferences,
@@ -285,3 +286,67 @@ output_dir = "{tmp_path / "out"}"
     )
     assert result.exit_code == 1
     assert "No item found" in result.output
+
+
+def _rating_workspace(tmp_path: Path) -> tuple[Path, BriefingStore]:
+    config_path = tmp_path / "briefing.toml"
+    config_path.write_text(
+        f"""
+[briefing]
+id = "daily"
+name = "Daily"
+description = "d"
+timezone = "America/Denver"
+preference_learning_enabled = true
+database_path = "{tmp_path / "b.sqlite3"}"
+output_dir = "{tmp_path / "out"}"
+
+[[sources]]
+id = "alpha"
+type = "rss"
+label = "Alpha"
+url = "https://example.com/feed"
+category = "ai"
+""",
+        encoding="utf-8",
+    )
+    items = [
+        BriefingItem(
+            id=f"item{n}", source_id="alpha", source_label="Alpha",
+            title=f"Story {n}", content="body",
+        )
+        for n in (1, 2, 3)
+    ]
+    config = load_config(config_path)
+    store = BriefingStore(config.database_path)
+    store.init()
+    store.upsert_items("daily", items)
+    store.save_episode(config.id, build_episode_plan(config, items))
+    return config_path, store
+
+
+def test_rate_without_an_id_walks_through_the_latest_episode(tmp_path: Path):
+    config_path, store = _rating_workspace(tmp_path)
+
+    # 5 for the first, a typo then 2 for the second, Enter to skip the third
+    result = runner.invoke(
+        brief_app, ["rate", "--config", str(config_path)], input="5\n9\n2\n\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    ratings = {r.title: r.rating for r in store.list_ratings("daily")}
+    assert sorted(ratings.values()) == [2.0, 5.0]
+    assert "2 stories rated" in result.output
+    assert {r.category for r in store.list_ratings("daily")} == {"ai"}
+
+    # Only the skipped story is asked about the next time; q stops
+    again = runner.invoke(brief_app, ["rate", "--config", str(config_path)], input="q\n")
+    assert again.exit_code == 0, again.output
+    assert again.output.count("Story") == 1
+    assert len(store.list_ratings("daily")) == 2
+
+
+def test_rate_with_an_id_and_no_rating_explains_itself(tmp_path: Path):
+    config_path, _ = _rating_workspace(tmp_path)
+    result = runner.invoke(brief_app, ["rate", "item1", "--config", str(config_path)])
+    assert result.exit_code == 2

@@ -31,6 +31,13 @@ BriefingTemplate = Literal[
     "study-notes",
     "conversation",
 ]
+# OpenAI model for the spoken script, `nn brief ask` and translation.
+DEFAULT_TEXT_MODEL = "gpt-6-luna"
+# Models OpenAI has announced it is turning off, for `nn brief doctor`:
+# https://developers.openai.com/api/docs/deprecations
+OPENAI_SHUTDOWNS = dict.fromkeys(
+    ("gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini"), "January 14, 2027"
+)
 RenderProfile = Literal["balanced", "fast", "hq"]
 TranscriptionProvider = Literal["auto", "openai", "local"]
 DetailLevel = Literal["brief", "detailed"]
@@ -117,6 +124,8 @@ class BriefingConfig(BaseModel):
     notify_webhook_url_env: str | None = None
     notify_telegram_token_env: str | None = None
     notify_telegram_chat_id_env: str | None = None
+    # Shown at the end of `nn brief video`, under the source, e.g. your website.
+    video_credit: str = ""
     default_render_profile: RenderProfile = "balanced"
     media_transcription_provider: TranscriptionProvider = "auto"
     database_path: Path = Path(".neuralnoise/briefing.sqlite3")

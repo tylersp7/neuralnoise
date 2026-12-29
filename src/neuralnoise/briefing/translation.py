@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL
 from neuralnoise.briefing.preprocessing import split_into_sentences, strip_llm_artifacts
 
 __all__ = [
@@ -92,7 +93,7 @@ def translate_text(
     target_lang: str = "en",
     *,
     client: object | None = None,
-    model: str = "gpt-4o-mini",
+    model: str = DEFAULT_TEXT_MODEL,
     max_chars: int = 4000,
 ) -> str:
     """Translate ``text`` to ``target_lang`` via chunked LLM calls.

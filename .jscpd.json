@@ -1,0 +1,16 @@
+{
+	"threshold": 5,
+	"minTokens": 50,
+	"reporters": ["console"],
+	"ignore": [
+		"**/.venv/**",
+		"**/__pycache__/**",
+		"**/dist/**",
+		"**/build/**",
+		"tests/**",
+		".agents/**",
+		".claude/**",
+		"uv.lock"
+	],
+	"format": ["python"]
+}

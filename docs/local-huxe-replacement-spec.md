@@ -14,7 +14,7 @@ The local replacement should generate personalized daily podcast-style briefings
 - calendar events, after the daily briefing loop works
 - on-demand deep-dive prompts
 
-The first version should run locally on macOS from `~/DevVault/neuralnoise`, keep its state in SQLite, and publish artifacts to local files. A later version can expose a private RSS feed over localhost or Tailscale.
+The first version should run locally on macOS from the cloned folder, keep its state in SQLite, and publish artifacts to local files. A later version can expose a private RSS feed over localhost or Tailscale.
 
 ## Non-Goals For MVP
 
@@ -223,7 +223,7 @@ Keep this feed-first model even as connectors expand; it is the cleanest durable
 MVP can be manual. V1 should install a macOS `launchd` job that runs:
 
 ```bash
-cd ~/DevVault/neuralnoise
+cd neuralnoise
 uv run --no-sync --no-dev nn brief run --render
 ```
 

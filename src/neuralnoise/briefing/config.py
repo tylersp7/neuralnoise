@@ -47,12 +47,11 @@ notify_on = "never"
 # notify_telegram_token_env = "NN_BRIEF_NOTIFY_TELEGRAM_TOKEN"
 # notify_telegram_chat_id_env = "NN_BRIEF_NOTIFY_TELEGRAM_CHAT_ID"
 
-# Optional per-role model overrides (cheap planner + premium script, etc.).
+# The model that writes the spoken script for render_backend = "edge": an OpenAI model,
+# or "<provider>:<model>" for any other, e.g. "ollama:qwen3" on this computer. To set
+# it, add this table at the end of the file:
 # [briefing.models]
-# outline = "gpt-4o-mini"
-# script = "gpt-4o"
-# tts = "tts-1"
-# embedding = "text-embedding-3-small"
+# script = "gpt-6-luna"
 default_render_profile = "balanced"
 media_transcription_provider = "auto"
 database_path = ".neuralnoise/briefing.sqlite3"
@@ -127,7 +126,7 @@ enabled = false
 id = "google-ai-news"
 type = "google_news"
 label = "Google News: AI agents"
-query = "\"AI agents\" OR OpenAI OR Anthropic"
+query = '"AI agents" OR OpenAI OR Anthropic'
 category = "news"
 highlight_terms = ["launch", "model", "agent", "funding"]
 recency_hours = 72

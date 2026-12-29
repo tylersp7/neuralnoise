@@ -1,0 +1,39 @@
+{
+  "show": {
+    "name": "The NeuralNoise Podcast",
+    "about": "A podcast that explains interesting topics in technology and science, one episode at a time.",
+    "language": "English",
+    "format": "conversation"
+  },
+  "llm": {
+    "model": "openai:gpt-6.1-terra"
+  },
+  "speakers": {
+    "speaker1": {
+      "name": "Zach",
+      "about": "Zach is the host: curious and upbeat, asks the questions listeners would ask.",
+      "settings": {
+        "provider": "elevenlabs",
+        "voice_model": "eleven_v4",
+        "voice_id": "bIHbv24MWmeRgasZH58o",
+        "voice_settings": {
+          "stability": 0.6,
+          "similarity_boost": 0.95
+        }
+      }
+    },
+    "speaker2": {
+      "name": "Emily",
+      "about": "Emily is the co-host: knows the topic in depth and explains it with examples.",
+      "settings": {
+        "provider": "elevenlabs",
+        "voice_model": "eleven_v4",
+        "voice_id": "cgSgspJ2msm6clMCkdW9",
+        "voice_settings": {
+          "stability": 0.6,
+          "similarity_boost": 0.75
+        }
+      }
+    }
+  }
+}

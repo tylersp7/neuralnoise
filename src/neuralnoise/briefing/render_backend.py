@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
 
-from neuralnoise.briefing.models import BriefingConfig
+from pydantic import ValidationError
+
+from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL, BriefingConfig
 from neuralnoise.briefing.script import parse_dialogue_script
 from neuralnoise.briefing.tts_edge import (
     DEFAULT_VOICES,
@@ -13,8 +16,12 @@ from neuralnoise.briefing.tts_edge import (
     SynthFn,
     synthesize_script,
 )
-from neuralnoise.models import Speaker, StudioConfig
+from neuralnoise.llm import api_key_names
+from neuralnoise.models import StudioConfig
 from neuralnoise.studio import generate_podcast_episode
+from neuralnoise.tts import TTSSetupError, check_providers
+
+FAST_ELEVENLABS_MODEL = "eleven_v4_turbo"
 
 
 class RenderBackend(Protocol):
@@ -39,9 +46,17 @@ class NeuralNoiseRenderBackend:
         self.config = config
 
     def validate(self, studio_config: StudioConfig) -> list[str]:
-        missing: list[str] = []
-        for speaker in studio_config.speakers.values():
-            missing.extend(_speaker_env_requirements(speaker))
+        """What still has to be set up before this studio config can render."""
+        missing = _missing_api_keys(studio_config.llm.model)
+        for model in studio_config.llm.agent_models.values():
+            missing.extend(_missing_api_keys(model))
+        speakers = studio_config.speakers.values()
+        if any(s.settings.provider == "elevenlabs" for s in speakers):
+            missing.extend(_unset(("ELEVENLABS_API_KEY",)))
+        try:
+            check_providers(speakers)
+        except TTSSetupError as exc:
+            missing.append(str(exc))
         return sorted(set(missing))
 
     def render(
@@ -58,10 +73,9 @@ class NeuralNoiseRenderBackend:
             generate_podcast_episode(
                 episode_name,
                 content_markdown,
-                config=studio_config,
+                config=_apply_render_profile(studio_config, render_profile),
                 format=audio_format,
                 only_script=only_script,
-                render_profile=render_profile,
             )
         except Exception as exc:
             raise RuntimeError(
@@ -98,11 +112,15 @@ class EdgeTTSRenderBackend:
         self._voices = voices or DEFAULT_VOICES
 
     def validate(self) -> list[str]:
-        # edge-tts is keyless; the dialogue-script step needs OpenAI (unless a
-        # script_fn is injected).
-        if self._script_fn is None and os.getenv("OPENAI_API_KEY") is None:
-            return ["OPENAI_API_KEY"]
-        return []
+        # edge-tts is keyless; the dialogue-script step needs its model's key (unless
+        # a script_fn is injected).
+        if self._script_fn is not None:
+            return []
+        model = self._script_model()
+        return _missing_api_keys(model if _names_provider(model) else f"openai:{model}")
+
+    def _script_model(self) -> str:
+        return self.config.model_for("script") or DEFAULT_TEXT_MODEL
 
     def render(
         self,
@@ -139,17 +157,36 @@ class EdgeTTSRenderBackend:
         return artifacts
 
     def _generate_script(self, content_markdown: str) -> str:
-        from openai import OpenAI
-
-        model = self.config.model_for("script", "gpt-4o-mini")
-        client = OpenAI()
+        model = self._script_model()
         prompt = _build_script_prompt(
             content_markdown,
             detailed=self.config.detail_level == "detailed",
             style=self.config.narration_style,
         )
-        response = client.responses.create(model=model, input=prompt)
-        return response.output_text
+        return complete_text(model, prompt)
+
+
+def complete_text(model: str, prompt: str) -> str:
+    """One answer from an OpenAI model, or from ``<provider>:<model>`` for any other."""
+    if _names_provider(model):
+        import any_llm
+
+        completion = any_llm.completion(
+            model=model, messages=[{"role": "user", "content": prompt}]
+        )
+        text = completion.choices[0].message.content or ""
+        # Local reasoning models can think out loud before the answer.
+        return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+    from openai import OpenAI
+
+    return OpenAI().responses.create(model=model, input=prompt).output_text
+
+
+def _names_provider(model: str) -> bool:
+    """Whether ``model`` is an any-llm name (``ollama:qwen3``). A bare name, or a
+    fine-tuned one (``ft:...``), is an OpenAI model."""
+    return ":" in model and not model.startswith("ft:")
 
 
 def _build_script_prompt(
@@ -192,7 +229,11 @@ def _build_script_prompt(
         )
     return (
         f"{framing} Ground every claim in the cited material. {length_guidance} "
-        "Do not invent specifics or read out raw URLs.\n\n"
+        "Do not invent specifics or read out raw URLs. Quote only what the material "
+        "says word for word; put everything else in your own words. Use plain spoken "
+        "English, and skip stock phrases such as \"let's dive in\", \"delve\", "
+        "\"game-changer\", \"in today's fast-paced world\" and \"it's important to "
+        "note\".\n\n"
         f"{content_markdown}"
     )
 
@@ -209,11 +250,49 @@ def validate_studio_config_path(path: Path) -> list[str]:
     return []
 
 
-def _speaker_env_requirements(speaker: Speaker) -> list[str]:
-    if speaker.settings.provider == "openai":
-        return ["OPENAI_API_KEY"]
-    if speaker.settings.provider == "elevenlabs":
-        return ["ELEVENLABS_API_KEY"]
-    if speaker.settings.provider == "hume":
-        return ["HUME_API_KEY"]
-    return []
+def load_studio_config(path: Path) -> StudioConfig:
+    """The studio config at ``path``, or a ``ValueError`` that says what to fix."""
+    if issues := validate_studio_config_path(path):
+        raise ValueError(f"{issues[0]}. Create one with `nn init`.")
+    text = path.read_text(encoding="utf-8")
+    try:
+        return StudioConfig.model_validate_json(text)
+    except ValidationError as exc:
+        hint = ""
+        if re.search(r'"provider"\s*:\s*"(openai|hume)"', text):
+            hint = (
+                " OpenAI and Hume voices are no longer supported: use elevenlabs, kokoro "
+                "or qwen (`nn init` writes a new config)."
+            )
+        problem = exc.errors()[0]["msg"]
+        raise ValueError(f"{path} is not a valid studio config: {problem}.{hint}") from exc
+
+
+def _unset(names: tuple[str, ...]) -> list[str]:
+    """``names`` joined as one entry when none of them is set, else nothing."""
+    if not names or any(os.getenv(name) for name in names):
+        return []
+    return [" or ".join(names)]
+
+
+def _missing_api_keys(model: str) -> list[str]:
+    try:
+        return _unset(api_key_names(model))
+    except ValueError as exc:
+        return [f"valid model name ({exc})"]
+
+
+def _apply_render_profile(
+    config: StudioConfig, render_profile: Literal["balanced", "fast", "hq"]
+) -> StudioConfig:
+    """``fast`` swaps ElevenLabs voices to the turbo model. ``balanced`` and ``hq``
+    keep the models in the studio config; local voices have one quality."""
+    if render_profile != "fast":
+        return config
+    speakers = {}
+    for speaker_id, speaker in config.speakers.items():
+        settings = speaker.settings
+        if settings.provider == "elevenlabs":
+            settings = settings.model_copy(update={"voice_model": FAST_ELEVENLABS_MODEL})
+        speakers[speaker_id] = speaker.model_copy(update={"settings": settings})
+    return config.model_copy(update={"speakers": speakers})

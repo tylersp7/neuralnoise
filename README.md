@@ -1,122 +1,187 @@
-# NeuralNoise: The AI Podcast Studio
+# NeuralNoise: your morning news, read to you
 
-<p align="center">
-    <a href="https://colab.research.google.com/drive/1-1aaRFoxJL03oUn7IB0DcfxFeWq7Vw5n?usp=sharing" alt="Open in Google Colab">
-        <img src="https://colab.research.google.com/assets/colab-badge.svg" /></a>
-    <a href="https://github.com/badges/shields/pulse" alt="Activity">
-        <img src="https://img.shields.io/github/commit-activity/m/leopiney/neuralnoise" /></a>
-    <a href="https://pypi.python.org/pypi/neuralnoise" alt="PyPI - Latest version">
-        <img src="https://img.shields.io/pypi/v/neuralnoise.svg" /></a>
-    <a href="https://pypistats.org/packages/neuralnoise" alt="Latest version">
-        <img alt="PyPI - Downloads" src="https://img.shields.io/pypi/dm/neuralnoise"></a>
-</p>
+NeuralNoise collects the news, email, calendar and notes you choose, picks what matters
+to you, and turns it into a short audio briefing with its sources listed.
 
-<div align="center">
-  <img src="./assets/banner.png" alt="NeuralNoise banner" />
-</div>
+It is built on [Leonardo Piñeyro's NeuralNoise](https://github.com/leopiney/neuralnoise),
+an AI podcast studio. This version adds the daily briefing (`nn brief`) and keeps the
+studio (`nn generate`).
 
-NeuralNoise is an AI-powered podcast studio that uses multiple AI agents working together. These agents collaborate to analyze content, write scripts, and generate audio, creating high-quality podcast content with minimal human input. The team generates a script that the cast team (using a TTS tool of your choice) will then record.
+**[Try the morning brief demo](https://claude.ai/artifact/GReRnT93xcX44bfsnWdP6j)**: it uses
+made-up news and runs in your browser.
 
-## Features
+## What it does
 
-- 🔍 Content analysis, script generation, and content edition using [AG2](https://github.com/ag2ai/ag2) group chat of agents
-- 📢 High-quality voice synthesis with [ElevenLabs](https://elevenlabs.io/api) or [OpenAI](https://platform.openai.com/docs/guides/text-to-speech)
-- 🔉 Audio processing and manipulation with [pydub](https://github.com/jiaaro/pydub)
-- 📜 Easy way to [manually edit parts of the script](#want-to-edit-the-generated-script) and regenerate the podcast
+- **Collects** from news feeds, Google News, Hacker News, Reddit, websites, GitHub releases,
+  YouTube transcripts, email, Google Calendar and Tasks, documents, recordings and your own
+  notes. Everything is read-only.
+- **Chooses** by your interests, how recent a story is and how you rated earlier ones. It
+  records why each story was picked.
+- **Speaks** as one narrator or two hosts, with a transcript.
+- **Checks itself.** It flags a script that cites a source it was not given. With the free
+  Edge voices, it also flags audio that came out shorter than the script.
+- **Delivers** an MP3 and a private podcast feed on your computer, with an optional Telegram
+  or webhook message when it is ready.
 
-<p align="center">
-    <img src="https://api.star-history.com/svg?repos=leopiney/neuralnoise&type=Date" alt="leopiney/neuralnoise GithubStars history" />
-</p>
-
----
-
-## Examples
-
-| Source | Type | NeuralNoise | Download |
-| ---- | ---- | ---- | ---- |
-| [TikTok owner sacks intern for sabotaging AI project](https://www.bbc.com/news/articles/c7v62gg49zro)                                                                    | 🌐 Web article | <video src="https://github.com/user-attachments/assets/e79982c8-bb58-4395-8bce-aa25eee0b5c5" /> | [Link](https://github.com/user-attachments/assets/e79982c8-bb58-4395-8bce-aa25eee0b5c5) |
-| [Before you buy a domain name, first check to see if it's haunted](https://www.bryanbraun.com/2024/10/25/before-you-buy-a-domain-name-first-check-to-see-if-its-haunted/)| 🌐 Web article | <video src="https://github.com/user-attachments/assets/53fabfd9-5422-431a-9ed5-6d9dd58de92e" /> | [Link](https://github.com/user-attachments/assets/53fabfd9-5422-431a-9ed5-6d9dd58de92e) |
-| [Linus Torvalds Comments On The Russian Linux Maintainers Being Delisted](https://www.phoronix.com/news/Linus-Torvalds-Russian-Devs)                                     | 🌐 Web article | <video src="https://github.com/user-attachments/assets/85671e26-ae06-4152-b6a2-e5aa6916e5b0" /> | [Link](https://github.com/user-attachments/assets/85671e26-ae06-4152-b6a2-e5aa6916e5b0) |
-| [Hallo2: Long-Duration and High-Resolution Audio-Driven Portrait Image Animation](https://arxiv.org/pdf/2410.07718v2)                                                    | 📗 PDF | <video src="https://github.com/user-attachments/assets/9bf999f7-59d9-4f04-a2aa-892c4d727a21" /> | [Link](https://github.com/user-attachments/assets/9bf999f7-59d9-4f04-a2aa-892c4d727a21) |
-| [Ep17. Welcome Jensen Huang \| BG2 w/ Bill Gurley & Brad Gerstner](https://youtu.be/bUrCR4jQQg8?si=UeF4JQ4rDZJG-l3W)                                                     | 📺 YouTube | <video src="https://github.com/user-attachments/assets/e5ac1c08-46d3-4e8b-bea7-4b30b083dc4b" /> | [Link](https://github.com/user-attachments/assets/e5ac1c08-46d3-4e8b-bea7-4b30b083dc4b) |
-| [Notepad++ turns 21](https://learnhub.top/celebrating-21-years-of-notepad-the-legendary-journey-of-our-favorite-text-editor/), [Apple releases M4](https://www.apple.com/newsroom/2024/10/new-macbook-pro-features-m4-family-of-chips-and-apple-intelligence/), [OpenAI Search release](https://openai.com/index/introducing-chatgpt-search/)                                                                    | 🌐 Multiple web articles | <video src="https://github.com/user-attachments/assets/6fea6b51-d75c-4990-9441-3a45118b9ce0" /> | [Link](https://github.com/user-attachments/assets/6fea6b51-d75c-4990-9441-3a45118b9ce0) |
-
-## Objective
-
-The main objective of NeuralNoise is to create a Python package that simplifies the process of generating AI podcasts. It utilizes OpenAI for content analysis and script generation, ElevenLabs for high-quality text-to-speech conversion, and Streamlit for an intuitive user interface.
-
-## Installation
-
-To install NeuralNoise, follow these steps:
-
-1. Install the package:
-
-   ```
-   pip install neuralnoise
-   ```
-
-   or from source:
-
-   ```
-   git clone https://github.com/leopiney/neuralnoise.git
-   cd neuralnoise
-   pip install .
-   ```
-
-2. Set up your API keys:
-
-   - Create a `.env` file in the project root
-   - Add your OpenAI and ElevenLabs API keys:
-
-     ```
-     OPENAI_API_KEY=your_openai_api_key
-
-     # Optional
-     ELEVENLABS_API_KEY=your_elevenlabs_api_key
-     ```
-
-## Usage
-
-To run the NeuralNoise application first make sure that you create a configuration file you want to use. There are examples in the `config` folder.
-
-Then you can run the application with:
-
-```
-nn generate --name <name> <url|file> [<url|file>...]
+```mermaid
+flowchart LR
+    A[Your sources] --> B[Collect and remove repeats]
+    B --> C[Rank by interests, age and ratings]
+    C --> D[Write the script]
+    D --> E[Read it aloud]
+    E --> F[Check sources and length]
+    F --> G[MP3, transcript and feed]
+    G -. your ratings .-> C
 ```
 
-## Want to edit the generated script?
+## Quick start
 
-The generated script and audio segments are saved in the `output/<name>` folder. To edit the script:
+You need Python 3.11 to 3.13, [uv](https://docs.astral.sh/uv/) and
+[FFmpeg](https://ffmpeg.org/).
 
-1. Locate the JSON file in this folder containing all script segments and their text content.
-2. Make your desired changes to specific segments in the JSON file. Locate the "sections" and "segments" content in this file that you want to change, then feel free to edit the content of the segments you want to change.
-3. Run the same command as before with the same name (`nn generate --name <name>`) to regenerate the podcast.
+```bash
+git clone https://github.com/tylersp7/neuralnoise.git
+cd neuralnoise
+uv sync --extra edge
+uv run nn brief init
+```
 
-The application will regenerate the podcast, preserving unmodified segments and only processing the changed ones. This approach allows for efficient editing without regenerating the entire podcast from scratch.
+This creates `briefing.toml`. Add a note, or change `enabled = false` to `true` on a source in
+`briefing.toml` (Hacker News needs no account). Then build a written briefing, which needs no
+API key:
 
-## Roadmap
+```bash
+uv run nn brief note add --title "Friday" "Call the plumber before noon."
+uv run nn brief run
+```
 
-- [x] Better PDF and articles content extraction.
-- [ ] Add interactive ways of using NeuralNoise (Gradio/Colab/etc)
-- [ ] Add local LLM provider. More generic LLM configuration. Leverage AutoGen for this.
-- [ ] Add local TTS provider
-- [ ] Add podcast generation format options: interview, narrative, etc.
-- [x] Add podcast generation from multiple source files
-- [ ] Add more agent roles to the studio. For example, a "Content Curator" or "Content Researcher" that uses tools to find and curate content before being analyzed. Or a "Sponsor" agent that writes sague into ads sections in the podcast script ([à la LTT](https://www.youtube.com/live/EefvOLKoXdg?si=G1714t2jK4ZIvao0&t=5307)).
-- [ ] Add music and sound effects options
-- [ ] Real-time podcast generation with human and AI collaboration (🤔)
+To hear it, set `render_backend = "edge"` in `briefing.toml`, put your `OPENAI_API_KEY` in a
+`.env` file and run:
 
-## Contributing
+```bash
+uv run nn brief run --render
+```
 
-Contributions to NeuralNoise are welcome! Please feel free to submit a Pull Request.
+The episode is saved in `output/briefings/`. If something is missing,
+`uv run nn brief doctor` says what.
 
-## License
+## Everyday commands
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Put `uv run` in front of each one.
 
-## Related projects
+| Command | What it does |
+| --- | --- |
+| `nn brief run --render` | Build today's briefing and read it aloud |
+| `nn brief rate` | Rate the latest stories from 1 to 5, one by one |
+| `nn brief ask "question"` | Answer from your saved notes and stories |
+| `nn brief note add --title "..." "..."` | Save a note for the next briefing |
+| `nn brief doctor` | Check settings, keys and sources |
+| `nn brief source status` | Show which sources have gone quiet |
+| `nn brief history` | List recent briefings and whether they passed their checks |
+| `nn brief video` | List the latest stories, then make a one-minute video of the one you pick |
+| `nn brief verify-audio` | Transcribe the latest Edge-voice episode and look for missing words (needs Whisper) |
+| `nn brief feed`, then `nn brief serve` | Offer the episodes as a private podcast feed |
+| `nn brief schedule --hour 7` | Print a daily schedule for macOS |
 
-- [NotebookLM](https://notebooklm.google.com/)
-- [Podcastify.ai](https://github.com/souzatharsis/podcastfy)
-- [Open-NotebookLM](https://github.com/gabrielchua/open-notebooklm)
+Ratings change the ranking once you set `preference_learning_enabled = true` and have rated
+five stories. Recent ratings count more than old ones.
+
+The [briefing guide](docs/local-huxe-quickstart.md) covers every source, email and Google
+sign-in, narration styles, notifications and schedules.
+
+## Choosing where the work happens
+
+| Step | Online | On your computer |
+| --- | --- | --- |
+| Writing the script | OpenAI by default, or Anthropic, Gemini and others | A model in [Ollama](https://ollama.com/) |
+| Reading it aloud | Microsoft Edge voices (free, no key) or ElevenLabs | Kokoro or Qwen3-TTS |
+| Transcribing recordings | OpenAI | Whisper or whisper.cpp |
+
+To write the script for the Edge voices with a local model, add this at the end of
+`briefing.toml`:
+
+```toml
+[briefing.models]
+script = "ollama:qwen3"
+```
+
+Ollama's default limit can be too small for a long briefing. If stories go missing, raise its
+[context length](https://docs.ollama.com/context-length).
+
+For local voices, run `uv sync --extra edge --extra kokoro`, set
+`render_backend = "neuralnoise"` and run `uv run nn init` to choose the
+model and voices. See [local voices](docs/studio.md#local-voices-kokoro-and-qwen3-tts).
+
+**Privacy.** Your settings, database, episodes and `.env` stay on your computer and are
+ignored by git. Any step you leave online sends that text or audio to its provider, including
+email and calendar items if you turned those sources on.
+
+## Make a short video of one story
+
+```bash
+uv sync --extra edge --extra video
+uv run playwright install chromium       # once: the browser that draws the video
+uv run nn brief video                    # list the latest stories
+uv run nn brief video S2 --script-only   # write the script, so you can edit it
+uv run nn brief video S2                 # record the voice and draw the video
+```
+
+You get a 1080p `video.mp4` with captions and a `captions.srt`, in the episode's folder under
+`videos/`. The script model picks from five kinds of scene (headline, message, steps,
+comparison and number). NeuralNoise then looks for each number and quote in the story, and
+stops if one isn't there, written the same way.
+
+That check has limits. A real number can still be used for the wrong thing ("5 gigawatts" for
+"5 megawatts"), a quote can be cut short, and words such as "doubled" or "a third" aren't
+checked. Read the script and watch the video before you share it.
+
+The story goes to your script model, and the spoken lines go to Microsoft's free Edge voice
+service. The page that draws the video loads its fonts from Google. Emails, calendar events and
+tasks are refused, and so is any story whose source is no longer in your config.
+
+To show your website at the end, set `video_credit` under `[briefing]`.
+
+## Make a podcast from an article
+
+The original studio is included. It takes web pages, PDFs and YouTube links, and writes a
+conversation, an interview or a narrated story:
+
+```bash
+uv run nn init
+uv run nn generate --name my-episode https://example.com/article
+```
+
+See the [studio guide](docs/studio.md) for models, voices, music and editing the script.
+
+## Updating from the June 2026 version
+
+- Use Python 3.11 to 3.13. Version 3.14 is not supported yet.
+- The studio's OpenAI and Hume voices are gone, along with `config/config_openai.json` and the
+  other files like it. Run `uv run nn init` to create `neuralnoise.json`. Briefings that use
+  `render_backend = "edge"` are not affected.
+- OpenAI turns off `gpt-4o` and `gpt-4o-mini`
+  [on January 14, 2027](https://developers.openai.com/api/docs/deprecations). If `briefing.toml`
+  names one of them under `[briefing.models]`, change it to `gpt-6-luna`. `nn brief doctor`
+  reminds you.
+- Recordings without a transcript file are transcribed once more, because an earlier version
+  could keep the words of an older recording.
+
+## Development
+
+```bash
+uv sync
+uv run pytest
+uv run pre-commit run --all-files
+```
+
+The briefing is in `src/neuralnoise/briefing/`, the studio in the rest of `src/neuralnoise/`.
+The briefing code is exempt from the studio's stricter style and type checks for now.
+
+## Credits and license
+
+The studio, its agents and the `nn` command are the work of
+[Leonardo Piñeyro](https://github.com/leopiney) and the contributors to
+[the original project](https://github.com/leopiney/neuralnoise). The daily briefing was added
+by [Tyler Sparks](https://github.com/tylersp7).
+
+[MIT License](LICENSE).

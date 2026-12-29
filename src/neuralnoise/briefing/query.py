@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from openai import OpenAI
 
+from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL
 from neuralnoise.briefing.citations import build_episode_citations, citation_for_item, citation_for_note
 from neuralnoise.briefing.models import BriefingItem, BriefingNote
 from neuralnoise.briefing.preprocessing import strip_llm_artifacts
@@ -95,7 +96,7 @@ def render_context_report(question: str, hits: list[ContextHit]) -> str:
 def synthesize_answer(
     question: str,
     hits: list[ContextHit],
-    model: str = "gpt-4o-mini",
+    model: str = DEFAULT_TEXT_MODEL,
 ) -> str:
     if not hits:
         return "No relevant notes or source items were found."
