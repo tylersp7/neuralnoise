@@ -308,7 +308,7 @@ uv run --no-sync --no-dev nn brief doctor
 To include render-backend checks against a specific studio config:
 
 ```bash
-uv run --no-sync --no-dev nn brief doctor --studio-config config/config_openai.json
+uv run --no-sync --no-dev nn brief doctor --studio-config neuralnoise.json
 ```
 
 `nn brief ingest` now also writes `.neuralnoise/ingest-latest.json` beside the briefing database, and `nn brief run` writes both the episode-local `ingest_report.json` and the rolling latest report.

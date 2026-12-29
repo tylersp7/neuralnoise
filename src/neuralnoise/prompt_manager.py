@@ -1,145 +1,57 @@
-from enum import Enum, auto
+import re
+from enum import StrEnum
 from pathlib import Path
 from string import Template
 
+from neuralnoise.utils import package_root
 
-class PromptType(Enum):
-    """Enumeration of all available prompt types."""
+# A block of instructions for one episode format: ``<format-instructions
+# format="narrative">...</format-instructions>``.
+FORMAT_BLOCK = re.compile(
+    r'[ \t]*<format-instructions format="(?P<format>[^"]*)">.*?</format-instructions>\n?',
+    re.DOTALL,
+)
 
-    CONTENT_ANALYZER = auto()
-    PLANNER = auto()
-    SCRIPT_GENERATOR = auto()
-    EDITOR = auto()
-    USER_PROXY = auto()
-    USER_MESSAGE = auto()
-    MANAGER = auto()
+
+class PromptType(StrEnum):
+    """The prompts of the podcast studio, named after their file."""
+
+    CONTENT_CURATOR = "content_curator.system.xml"
+    MEDIA_DESCRIBER = "media_describer.system.xml"
+    CONTENT_SUMMARIZER = "content_summarizer.system.xml"
+    CONTENT_ANALYZER = "content_analyzer.system.xml"
+    PLANNER = "planner.system.xml"
+    SCRIPT_GENERATOR = "script_generation.system.xml"
+    EDITOR = "editor.system.xml"
+    SPONSOR = "sponsor.system.xml"
+    POST_PRODUCER = "post_producer.system.xml"
+    USER_MESSAGE = "user_proxy.message.xml"
 
 
 class PromptManager:
-    """
-    Manages loading and caching of system prompts for the neuralnoise application.
+    """Loads every prompt from ``prompts_dir`` (default: the bundled prompts) and
+    fills in ``${name}`` placeholders from ``variables``. Unknown placeholders are
+    kept, and a missing prompt file gives an empty prompt. With a ``format``
+    variable, the format instruction blocks of the other formats are removed."""
 
-    This class provides a centralized way to load and access prompts from the prompts directory.
-    It loads all prompts during initialization and provides methods to access and substitute
-    variables in the prompts.
-    """
-
-    _instance = None
-
-    def __new__(cls, *args, **kwargs):
-        """Implement singleton pattern to ensure only one instance exists."""
-        if cls._instance is None:
-            cls._instance = super(PromptManager, cls).__new__(cls)
-        return cls._instance
-
-    def __init__(self, prompts_dir: Path | None = None, language: str = "en"):
-        """
-        Initialize the PromptManager with the prompts directory and language.
-
-        Args:
-            prompts_dir: Directory containing prompt files. If None, uses the default package prompts.
-            language: Language code for prompt templates.
-        """
-        # Skip initialization if already initialized
-        if hasattr(self, "_initialized") and self._initialized:
-            return
-
-        self.language = language
-
-        # Set prompts directory
-        if prompts_dir is None:
-            from neuralnoise.utils import package_root
-
-            self.prompts_dir = package_root / "prompts"
-        else:
-            self.prompts_dir = Path(prompts_dir)
-
-        # Map of PromptType to file paths
-        self.prompt_files = {
-            PromptType.CONTENT_ANALYZER: self.prompts_dir
-            / "content_analyzer.system.xml",
-            PromptType.PLANNER: self.prompts_dir / "planner.system.xml",
-            PromptType.SCRIPT_GENERATOR: self.prompts_dir
-            / "script_generation.system.xml",
-            PromptType.EDITOR: self.prompts_dir / "editor.system.xml",
-            PromptType.USER_PROXY: self.prompts_dir / "user_proxy.system.xml",
-            PromptType.USER_MESSAGE: self.prompts_dir / "user_proxy.message.xml",
-            PromptType.MANAGER: self.prompts_dir / "manager.system.xml",
+    def __init__(self, prompts_dir: Path | None = None, **variables: object) -> None:
+        prompts_dir = Path(prompts_dir or package_root / "prompts")
+        self.format = variables.get("format")
+        self.prompts = {
+            prompt_type: self._for_format(
+                Template(path.read_text(encoding="utf-8")).safe_substitute(variables)
+            )
+            if (path := prompts_dir / prompt_type.value).exists()
+            else ""
+            for prompt_type in PromptType
         }
 
-        # Load all prompts
-        self.prompts: dict[PromptType, str] = {}
-        self._load_all_prompts()
+    def _for_format(self, prompt: str) -> str:
+        if self.format is None:
+            return prompt
+        return FORMAT_BLOCK.sub(
+            lambda block: block[0] if block["format"] == self.format else "", prompt
+        )
 
-        self._initialized = True
-
-    def _load_all_prompts(self) -> None:
-        """Load all prompts from the prompts directory."""
-        for prompt_type, file_path in self.prompt_files.items():
-            self.prompts[prompt_type] = self._load_prompt_file(file_path)
-
-    def _load_prompt_file(self, path: Path) -> str:
-        """
-        Load a prompt from a file.
-
-        Args:
-            path: Path to the prompt file.
-
-        Returns:
-            The content of the prompt file or an empty string if the file doesn't exist.
-        """
-        if not path.exists():
-            return ""
-
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        return content
-
-    def get_prompt(self, prompt_type: PromptType, **kwargs) -> str:
-        """
-        Get a prompt with variables substituted.
-
-        Args:
-            prompt_type: Type of prompt to get.
-            **kwargs: Variables to substitute in the prompt.
-
-        Returns:
-            The prompt with variables substituted.
-        """
-        content = self.prompts.get(prompt_type, "")
-
-        # Always include language in kwargs if not provided
-        if "language" not in kwargs:
-            kwargs["language"] = self.language
-
-        if content and kwargs:
-            template = Template(content)
-            content = template.safe_substitute(kwargs)
-
-        return content
-
-    def update_prompt(self, prompt_type: PromptType, **common_kwargs) -> None:
-        """
-        Update a prompt with common variables substituted.
-
-        Args:
-            **common_kwargs: Common variables to substitute in all prompts.
-
-        Returns:
-            Dictionary mapping prompt names to prompt content.
-        """
-        self.prompts[prompt_type] = self.get_prompt(prompt_type, **common_kwargs)
-
-    def update_prompts(self, **common_kwargs) -> None:
-        """
-        Update all prompts with common variables substituted.
-
-        Args:
-            **common_kwargs: Common variables to substitute in all prompts.
-
-        Returns:
-            Dictionary mapping prompt names to prompt content.
-        """
-        for prompt_type in PromptType:
-            self.prompts[prompt_type] = self.get_prompt(prompt_type, **common_kwargs)
+    def get_prompt(self, prompt_type: PromptType) -> str:
+        return self.prompts[prompt_type]

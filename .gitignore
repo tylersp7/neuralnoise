@@ -85,9 +85,6 @@ docs/_build/
 # PyBuilder
 target/
 
-# Streamlit
-.streamlit/
-
 # ElevenLabs
 elevenlabs_api_key.txt
 
@@ -117,3 +114,6 @@ chroma/
 data/
 output/
 parsed_docs/
+# Agent skills: restored from skills-lock.json with `npx skills experimental_install`
+.agents/skills/
+.claude/skills/

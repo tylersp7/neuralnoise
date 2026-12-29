@@ -52,6 +52,7 @@ from neuralnoise.briefing.query import (
 )
 from neuralnoise.briefing.render_backend import (
     build_render_backend,
+    load_studio_config,
     validate_studio_config_path,
 )
 from neuralnoise.briefing.reporting import (
@@ -71,7 +72,6 @@ from neuralnoise.briefing.validation import (
     validate_rendered_script_citations,
     write_validation_report,
 )
-from neuralnoise.models import StudioConfig
 
 app = typer.Typer(help="Build local personal audio briefings.")
 note_app = typer.Typer(help="Manage saved briefing notes.")
@@ -266,7 +266,7 @@ def run(
         help="Publish the local RSS feed after writing the briefing.",
     ),
     studio_config: Path = typer.Option(
-        Path("config/config_openai.json"),
+        Path("neuralnoise.json"),
         help="NeuralNoise studio config used for rendering.",
     ),
     render_profile: Literal["balanced", "fast", "hq"] | None = typer.Option(
@@ -375,7 +375,11 @@ def run(
                         raise typer.Exit(1)
             typer.secho("Rendered briefing with edge-tts", fg=typer.colors.GREEN)
         elif render:
-            studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
+            try:
+                studio = load_studio_config(studio_config)
+            except ValueError as exc:
+                typer.secho(str(exc), fg=typer.colors.RED)
+                raise typer.Exit(1) from exc
             backend = build_render_backend(config)
             missing_render_envs = backend.validate(studio)
             if missing_render_envs:
@@ -626,7 +630,7 @@ def doctor(
         help="Skip live source ingest checks.",
     ),
     studio_config: Path = typer.Option(
-        Path("config/config_openai.json"),
+        Path("neuralnoise.json"),
         help="Studio config used for render preflight checks.",
     ),
 ):
@@ -725,8 +729,11 @@ def doctor(
     else:
         studio_config_issues = validate_studio_config_path(studio_config)
         if studio_config.exists():
-            studio = StudioConfig.model_validate_json(studio_config.read_text(encoding="utf-8"))
-            studio_missing_envs = backend.validate(studio)
+            try:
+                studio_missing_envs = backend.validate(load_studio_config(studio_config))
+            except ValueError as exc:
+                studio_missing_envs = []
+                studio_config_issues.append(str(exc))
             if studio_missing_envs:
                 studio_config_issues.append(
                     "missing render credentials: " + ", ".join(sorted(set(studio_missing_envs)))
@@ -786,7 +793,7 @@ def schedule(
         help="Override render profile in the generated command.",
     ),
     studio_config: Path = typer.Option(
-        Path("config/config_openai.json"),
+        Path("neuralnoise.json"),
         help="Studio config path for the generated scheduled command.",
     ),
 ):

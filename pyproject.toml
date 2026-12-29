@@ -1,6 +1,6 @@
 [project]
 name = "neuralnoise"
-version = "2.0.1"
+version = "3.1.0"
 description = "An AI-powered podcast studio that uses multiple AI agents working together."
 authors = [
     { name = "Leonardo Piñeyro", email = "leopiney@gmail.com" }
@@ -10,7 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 
 keywords = [
-  "ai", "podcast", "notebooklm", "ag2", "autogen", "ai audio generation", "generative ai"
+  "ai", "podcast", "notebooklm", "ag2", "autogen", "any-llm", "ai audio generation", "generative ai"
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -23,46 +23,54 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
-  "Programming Language :: Python :: 3.14",
   "Programming Language :: Python :: 3 :: Only",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Multimedia :: Sound/Audio",
   "Topic :: Multimedia :: Sound/Audio :: Speech"
 ]
 
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11,<3.14"
 dependencies = [
-    "ag2>=0.7.6,<0.8",
+    "ag2[openai]>=1.4.0",
+    "any-llm-sdk[gemini,ollama]>=1.56.0",
+    # pydub imports audioop, which Python 3.13 removed.
     "audioop-lts>=0.2.2; python_version >= '3.13'",
-    "backoff>=2.2.1",
-    "beautifulsoup4>=4.12.3",
-    "crawl4ai==0.4.0",
-    "elevenlabs>=1.10.0",
-    "hume[microphone]>=0.4.2",
-    "langchain-community>=0.3.3",
-    "lxml>=5.3.0",
-    "openai>=1.52.2",
-    "pydantic>=2.9.2",
+    "elevenlabs>=2.81.0",
+    "fast-depends>=3.0.8,<4",
+    "firecrawl-py>=4.59.0",
+    "httpx>=0.29.0",
+    "mutagen>=1.48.1",
+    "openai>=3.61.0",
+    "pillow>=13.0.0",
+    "pydantic>=2.14.4",
     "pydub>=0.25.1",
     "pymupdf>=1.24.12",
-    "python-dotenv>=1.0.1",
+    "pymupdf4llm>=2.2",
+    "python-dotenv>=1.2.4",
     "requests>=2.32.3",
-    "tabulate>=0.9.0",
-    "tqdm>=4.66.5",
-    "typer>=0.12.5",
-    "youtube-transcript-api>=0.6.2",
+    "tabulate>=0.10.0",
+    "tqdm>=4.70.1",
+    "typer>=0.29.3",
+    "youtube-transcript-api>=1.2.5",
 ]
 
 [project.scripts]
 nn = "neuralnoise.cli:app"
 
 [project.optional-dependencies]
-local = [
-    "docker>=7.1.0",
-    "ollama>=0.4.4",
+# Local TTS engines, with their models downloaded from the Hugging Face Hub.
+# kokoro 0.9.4 does not install on Python 3.13 yet (it requires Python < 3.13).
+kokoro = [
+    "huggingface-hub>=0.34.0",
+    "kokoro>=0.9.4; python_version < '3.13'",
+    "numpy>=1.26.0",
+    "torch>=2.4.0",
 ]
-streamlit = [
-    "streamlit>=1.39.0",
+qwen = [
+    "huggingface-hub>=0.34.0",
+    "numpy>=1.26.0",
+    "qwen-tts>=0.1.1",
+    "torch>=2.4.0",
 ]
 # Read-only Google connectors for the briefing layer (gmail, google_calendar,
 # google_tasks sources + `nn brief google-oauth-setup`). Imported lazily, so the
@@ -90,6 +98,7 @@ packages = ["src/neuralnoise"]
 include = [
   "src/neuralnoise/**/*.py",
   "src/neuralnoise/prompts/**/*.xml",
+  "src/neuralnoise/default_config.json",
   "LICENSE",
   "README.md",
 ]
@@ -97,14 +106,149 @@ include = [
 
 [dependency-groups]
 dev = [
+    "complexipy>=9.0.0",
+    "deptry>=0.25.1",
+    "huggingface-hub>=0.34.0",
+    "import-linter==2.17",
     "ipdb>=0.13.13",
-    "ipykernel>=6.29.5",
-    "ipython>=8.28.0",
-    "mypy>=1.13.0",
-    "pytest>=8.3.3",
-    "ruff>=0.7.0",
-    "types-tabulate>=0.9.0.20240106",
+    "ipykernel>=7.4.0",
+    "ipython>=9.19.1",
+    "mypy>=2.4.1",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "pyyaml>=6.0.4",
+    "ruff>=0.17.6",
+    "types-pyyaml>=6.0.12.20261206",
+    "types-tabulate>=0.10.0.20261006",
+    "vulture>=2.16",
+]
+
+[tool.ruff]
+extend-exclude = [".agents", ".claude"]
+
+[tool.ruff.lint]
+# Ruff's defaults (E4, E7, E9, F) plus the rules below.
+extend-select = [
+    "I",       # import order
+    "UP",      # syntax for the target Python version
+    "B",       # likely bugs
+    "SIM",     # simplifications
+    "C4",      # comprehensions
+    "RUF",     # Ruff's own rules
+    "T20",     # print() outside scripts and tests
+    "E722",    # bare `except:`, which also catches KeyboardInterrupt and SystemExit
+    "BLE001",  # blind `except Exception`, which hides the failure it should surface
+    "ERA001",  # commented-out code; delete it, git keeps the history
+    "S101",    # assert in production code; python -O strips it, so raise a real error
+    "C90",     # cyclomatic complexity per function
+    "PLR0911", # too many return statements
+    "PLR0912", # too many branches
+    "PLR0913", # too many arguments
+    "PLR0915", # too many statements
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["T20", "S101"]
+# The briefing layer predates these gates. It keeps Ruff's defaults (E4, E7, E9, F).
+"src/neuralnoise/briefing/**" = ["I", "UP", "B", "SIM", "C4", "RUF", "PIE", "FURB", "PLW", "S112", "BLE001", "C90", "PLR"]
+"tests/test_{briefing,blueprints,connectors,notify,preferences,preprocessing,render_edge,render_verify,script,translation,tts_edge}.py" = ["I", "UP", "B", "SIM", "C4", "RUF", "PIE", "FURB", "PLR"]
+
+[tool.ruff.format]
+exclude = [
+    "src/neuralnoise/briefing/**",
+    "tests/test_{briefing,blueprints,connectors,notify,preferences,preprocessing,render_edge,render_verify,script,translation,tts_edge}.py",
 ]
 
 [tool.mypy]
+strict = true
+files = ["src", "tests"]
+# Some third-party dependencies (pydub, pymupdf4llm) ship no type stubs.
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# mutagen ships py.typed but leaves most of its functions unannotated, so it is read as
+# untyped (Any), like pydub.
+module = ["mutagen", "mutagen.*"]
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+# The briefing layer predates strict typing.
+module = [
+    "neuralnoise.briefing.*",
+    "tests.test_briefing", "tests.test_blueprints", "tests.test_connectors",
+    "tests.test_notify", "tests.test_preferences", "tests.test_preprocessing",
+    "tests.test_render_edge", "tests.test_render_verify", "tests.test_script",
+    "tests.test_translation", "tests.test_tts_edge",
+    "test_briefing", "test_blueprints", "test_connectors", "test_notify",
+    "test_preferences", "test_preprocessing", "test_render_edge",
+    "test_render_verify", "test_script", "test_translation", "test_tts_edge",
+]
+ignore_errors = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--cov", "--cov-report=term-missing:skip-covered"]
+
+[tool.coverage.run]
+source = ["src/neuralnoise"]
+branch = true
+
+[tool.coverage.report]
+# 85 for the studio alone; the briefing layer brings the total down.
+fail_under = 80
+
+[tool.complexipy]
+paths = ["src"]
+max-complexity-allowed = 15
+
+[tool.vulture]
+paths = ["src", "tests"]
+min_confidence = 60
+ignore_decorators = ["@pytest.fixture", "@app.command"]
+# ag2 calls hub listener hooks by name, and ModelConfig.create to build a model client.
+# HTMLParser calls its handle_* methods by name.
+# The import system calls exec_module on the loader of a test's FailingImport.
+ignore_names = [
+    "on_turn_failed", "create", "handle_starttag", "handle_endtag", "exec_module"
+]
+# Pydantic schema module: most fields are read only by serialization and by the LLM
+# response_format, so vulture reports them as unused.
+exclude = ["*/models.py", "*/briefing/*", "*/tests/test_briefing.py", "*/tests/test_notify.py", "*/tests/test_translation.py"]
+
+[tool.deptry]
+# The project's own package, so deptry does not report it as a missing dependency.
+known_first_party = ["neuralnoise"]
+# Installed agent skills are not project code; the example notebook is not shipped.
+extend_exclude = ['\.agents', '\.claude', 'examples']
+
+[tool.deptry.per_rule_ignores]
+# audioop-lts provides the `audioop` module that pydub imports on Python 3.13+.
+DEP002 = ["audioop-lts"]
+
+# Architecture gate (import-linter): fails on import cycles and on imports that point up the
+# layer stack. Run by `uv run lint-imports`, the pre-commit hook and CI.
+#
+# `layers` lists modules under the root package from the top layer to the bottom one. A layer
+# may import the layers below it, never one above.
+[tool.importlinter]
+root_package = "neuralnoise"
+
+[[tool.importlinter.contracts]]
+name = "No import cycles between sibling modules"
+type = "acyclic_siblings"
+ancestors = ["neuralnoise"]
+
+[[tool.importlinter.contracts]]
+name = "Layers"
+type = "layers"
+containers = ["neuralnoise"]
+layers = [
+    "cli",
+    "studio | wizard",
+    "extract | media | tts | prompt_manager | llm",
+    "models | utils | images",
+]

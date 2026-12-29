@@ -20,10 +20,12 @@ from neuralnoise.briefing.ingest import (
     write_ingest_report,
 )
 from neuralnoise.briefing.render_backend import (
+    FAST_ELEVENLABS_MODEL,
     NeuralNoiseRenderBackend,
+    _apply_render_profile,
     validate_studio_config_path,
 )
-from neuralnoise.briefing.models import BriefingItem, BriefingNote, BriefingSource
+from neuralnoise.briefing.models import BriefingConfig, BriefingItem, BriefingNote, BriefingSource
 from neuralnoise.briefing.planner import build_episode_plan, write_episode_artifacts
 from neuralnoise.briefing.query import render_context_report, search_briefing_context
 from neuralnoise.briefing.reporting import (
@@ -38,8 +40,13 @@ from neuralnoise.briefing.validation import (
     validate_rendered_script_citations,
     write_validation_report,
 )
-from neuralnoise.models import Show, Speaker, SpeakerSettings, StudioConfig
-from neuralnoise.studio.generate import _apply_render_profile
+from neuralnoise.models import (
+    ElevenLabsSpeakerSettings,
+    KokoroSpeakerSettings,
+    Show,
+    Speaker,
+    StudioConfig,
+)
 
 runner = CliRunner()
 
@@ -2299,19 +2306,17 @@ enabled = false
                 "speaker1": Speaker(
                     name="Host A",
                     about="Analytical",
-                    settings=SpeakerSettings(
+                    settings=ElevenLabsSpeakerSettings(
                         voice_id="alloy",
-                        provider="openai",
-                        voice_model="tts-1",
+                        voice_model="eleven_v4",
                     ),
                 ),
                 "speaker2": Speaker(
                     name="Host B",
                     about="Conversational",
-                    settings=SpeakerSettings(
+                    settings=ElevenLabsSpeakerSettings(
                         voice_id="alloy",
-                        provider="openai",
-                        voice_model="tts-1",
+                        voice_model="eleven_v4",
                     ),
                 ),
             },
@@ -2330,7 +2335,10 @@ enabled = false
     assert "Render backend: neuralnoise" in result.stdout
     assert "Default render profile: hq" in result.stdout
     assert "Media transcription provider: auto" in result.stdout
-    assert "Render preflight: missing render credentials: OPENAI_API_KEY" in result.stdout
+    assert (
+        "Render preflight: missing render credentials: ELEVENLABS_API_KEY, OPENAI_API_KEY"
+        in result.stdout
+    )
     assert "- Ingest check: 1 ok in " in result.stdout
 
 
@@ -2385,11 +2393,15 @@ enabled = true
                 "speaker1": Speaker(
                     name="Host A",
                     about="Analytical",
-                    settings=SpeakerSettings(
+                    settings=ElevenLabsSpeakerSettings(
                         voice_id="alloy",
-                        provider="openai",
-                        voice_model="tts-1",
+                        voice_model="eleven_v4",
                     ),
+                ),
+                "speaker2": Speaker(
+                    name="Host B",
+                    about="Conversational",
+                    settings=ElevenLabsSpeakerSettings(voice_id="ash"),
                 ),
             },
         ).model_dump_json(),
@@ -2550,57 +2562,78 @@ enabled = true
     assert str(tmp_path / "tasks_token.json") in result.stdout
 
 
-def test_apply_render_profile_switches_openai_voice_model():
-    config = StudioConfig(
+def _studio(*settings) -> StudioConfig:
+    return StudioConfig(
         show=Show(name="Test", about="About", language="English"),
         speakers={
-            "speaker1": Speaker(
-                name="A",
-                about="Host",
-                settings=SpeakerSettings(
-                    provider="openai",
-                    voice_model="tts-1",
-                    voice_id="alloy",
-                ),
-            )
+            f"speaker{index}": Speaker(name=f"Host {index}", about="Host", settings=voice)
+            for index, voice in enumerate(settings, start=1)
         },
     )
 
-    hq = _apply_render_profile(config, "hq")
+
+def test_fast_render_profile_uses_the_turbo_voice_model():
+    config = _studio(
+        ElevenLabsSpeakerSettings(voice_id="a"), KokoroSpeakerSettings(provider="kokoro")
+    )
+
     fast = _apply_render_profile(config, "fast")
 
-    assert hq.speakers["speaker1"].settings.voice_model == "tts-1-hd"
-    assert fast.speakers["speaker1"].settings.voice_model == "tts-1"
+    assert fast.speakers["speaker1"].settings.voice_model == FAST_ELEVENLABS_MODEL
+    assert fast.speakers["speaker2"] == config.speakers["speaker2"]
+    assert _apply_render_profile(config, "hq") == config
 
 
-def test_render_backend_validate_flags_provider_credentials(tmp_path: Path):
-    config = load_config(_write_basic_config(tmp_path))
-    backend = NeuralNoiseRenderBackend(config)
-    studio = StudioConfig(
-        show=Show(name="Show", about="About", language="en"),
-        speakers={
-            "speaker1": Speaker(
-                name="Host A",
-                about="Analytical",
-                settings=SpeakerSettings(
-                    voice_id="voice-a",
-                    provider="elevenlabs",
-                    voice_model="eleven_multilingual_v2",
-                ),
-            ),
-            "speaker2": Speaker(
-                name="Host B",
-                about="Conversational",
-                settings=SpeakerSettings(
-                    voice_id="voice-b",
-                    provider="hume",
-                    voice_model="eleven_multilingual_v2",
-                ),
-            ),
-        },
+def test_render_backend_validate_names_only_the_keys_that_are_missing(monkeypatch):
+    # validate() used to list the keys a voice needs even when they were set, so
+    # `nn brief run --render` always stopped with "prerequisites missing".
+    studio = _studio(
+        ElevenLabsSpeakerSettings(voice_id="a"), ElevenLabsSpeakerSettings(voice_id="b")
+    )
+    backend = NeuralNoiseRenderBackend(BriefingConfig())
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert backend.validate(studio) == ["ELEVENLABS_API_KEY", "OPENAI_API_KEY"]
+
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-value")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-value")
+    assert backend.validate(studio) == []
+
+
+def test_render_backend_validate_needs_no_key_for_a_local_model(monkeypatch):
+    for name in ("ELEVENLABS_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        "neuralnoise.briefing.render_backend.check_providers", lambda speakers: None
+    )
+    studio = _studio(
+        KokoroSpeakerSettings(provider="kokoro"), KokoroSpeakerSettings(provider="kokoro")
+    )
+    studio.llm.model = "ollama:qwen3"
+
+    assert NeuralNoiseRenderBackend(BriefingConfig()).validate(studio) == []
+
+
+def test_run_explains_a_studio_config_with_a_removed_voice_provider(tmp_path: Path):
+    studio_config = tmp_path / "studio.json"
+    voice = {"provider": "openai", "voice_id": "alloy", "voice_model": "tts-1"}
+    host = {"name": "A", "about": "Host", "settings": voice}
+    studio_config.write_text(
+        json.dumps(
+            {
+                "show": {"name": "S", "about": "A", "language": "en"},
+                "speakers": {"speaker1": host, "speaker2": host},
+            }
+        )
     )
 
-    assert backend.validate(studio) == ["ELEVENLABS_API_KEY", "HUME_API_KEY"]
+    result = runner.invoke(
+        brief_app,
+        ["doctor", "--config", str(_write_basic_config(tmp_path)), "--studio-config", str(studio_config)],
+    )
+
+    assert result.exit_code == 0
+    assert "OpenAI and Hume voices are no longer supported" in result.stdout
 
 
 def test_validate_studio_config_path_reports_missing_file(tmp_path: Path):
@@ -2651,19 +2684,17 @@ def test_briefing_schedule_command(tmp_path: Path):
                 "speaker1": Speaker(
                     name="Host A",
                     about="Analytical",
-                    settings=SpeakerSettings(
+                    settings=ElevenLabsSpeakerSettings(
                         voice_id="alloy",
-                        provider="openai",
-                        voice_model="tts-1",
+                        voice_model="eleven_v4",
                     ),
                 ),
                 "speaker2": Speaker(
                     name="Host B",
                     about="Conversational",
-                    settings=SpeakerSettings(
+                    settings=ElevenLabsSpeakerSettings(
                         voice_id="alloy",
-                        provider="openai",
-                        voice_model="tts-1",
+                        voice_model="eleven_v4",
                     ),
                 ),
             },

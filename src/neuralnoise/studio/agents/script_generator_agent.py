@@ -1,77 +1,68 @@
-import logging
 from typing import Any
 
-from autogen import AssistantAgent, SwarmResult
+from ag2 import Agent
+from ag2.config import ModelConfig
+from ag2.network import ChannelInject, ChannelStateInject, Handoff
 
-from neuralnoise.models import PodcastScript, SharedContext
+from neuralnoise.models import PodcastScript
+from neuralnoise.studio.agents.content_summarizer_agent import ContentExpert
+from neuralnoise.studio.agents.state import (
+    EDITOR,
+    SCRIPT_GENERATOR,
+    previous_section,
+    render,
+    save,
+    shared_context,
+)
 
 
 def create_script_generator_agent(
-    system_msg: str,
-    llm_config: dict,
-) -> AssistantAgent:
-    """Create and return a ScriptGeneratorAgent that writes a section script.
+    system_prompt: str, config: ModelConfig, content_expert: ContentExpert
+) -> Agent[Any]:
+    """Create the agent that writes the script of one section at a time, from the
+    summary and the facts of the content. ``content_expert`` answers its questions
+    about what they leave out."""
 
-    Args:
-        system_msg: Base system message for the agent
-        llm_config: LLM configuration dictionary
-        next_agent: The next agent to hand off to after script generation
-
-    Returns:
-        AssistantAgent: The configured script generator agent
-    """
-    logger = logging.getLogger(__name__)
-
-    def ask_content_summarizer_agent(
-        question: str,
-        context_variables: dict[str, Any] = {},
-    ) -> SwarmResult:
-        """Ask the ContentSummarizerAgent for any relevant information to make the script more accurate."""
-        logger.info("Asking ContentSummarizerAgent for any relevant information")
-
-        return SwarmResult(
-            values=f"ContentSummarizerAgent, I need to know more about this question: {question}",
-            context_variables=context_variables,
-            agent="ContentSummarizerAgent",
+    def prompt(state: ChannelStateInject) -> str:
+        context = shared_context(state)
+        index = context.current_section_index
+        return render(
+            system_prompt,
+            {
+                "content-summary": context.content_summary or "",
+                "content-facts": context.content_facts,
+                "content-analysis": context.content_analysis,
+                "execution-plan": context.execution_plans,
+                "current-section-index": str(index),
+                "previous-section": previous_section(context),
+                "current-draft": context.section_scripts.get(index),
+                "editor-feedback": context.section_feedbacks.get(index, []),
+            },
         )
 
-    def write_podcast_section_script(
-        podcast_script: PodcastScript | dict[str, Any],
-        context_variables: dict[str, Any] = {},
-    ) -> SwarmResult:
-        """Writes and saves a generated PodcastScript to the shared context.
+    async def ask_content_summarizer_agent(question: str) -> str:
+        """Ask the ContentSummarizerAgent, who has the whole source content, for a
+        detail that the summary and the facts do not have. Returns its answer."""
+        return await content_expert(question)
 
-        Args:
-            podcast_script: The generated podcast script
-            context_variables: The shared context variables
-
-        Returns:
-            SwarmResult: Result containing success message and next agent
-        """
-        logger.info("Writing script to shared context")
-        shared_state = SharedContext.model_validate(context_variables)
-
-        # Validate and convert to model if not already
-        if isinstance(podcast_script, PodcastScript):
-            script_dict = podcast_script.model_dump()
-        else:
-            script_dict = PodcastScript.model_validate(podcast_script).model_dump()
-
-        # Update the shared context with the generated script
-        section_id = script_dict["section_id"]
-        shared_state.section_scripts[section_id] = script_dict
-
-        return SwarmResult(
-            values="Successfully generated this section of the podcast script. I'll look forward to the EditorAgent's review.",
-            context_variables=shared_state.model_dump(),
-            agent="EditorAgent",
+    async def write_podcast_section_script(
+        podcast_script: PodcastScript,
+        state: ChannelStateInject,
+        channel: ChannelInject,
+    ) -> Handoff:
+        """Save the script of a section and hand it to the EditorAgent for review."""
+        context = shared_context(state)
+        context.current_section_index = podcast_script.section_id
+        context.section_scripts[podcast_script.section_id] = podcast_script
+        await save(channel, context, "section_scripts", "current_section_index")
+        return Handoff(
+            target=EDITOR,
+            reason=f"Section {podcast_script.section_id} is written. Please review it.",
         )
 
-    # Create and return the agent
-    agent = AssistantAgent(
-        name="ScriptGeneratorAgent",
-        system_message=system_msg,
-        llm_config=llm_config,
-        functions=[ask_content_summarizer_agent, write_podcast_section_script],
+    return Agent(
+        SCRIPT_GENERATOR,
+        prompt,
+        config=config,
+        tools=[ask_content_summarizer_agent, write_podcast_section_script],
     )
-    return agent

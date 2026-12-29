@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
+
+from pydantic import ValidationError
 
 from neuralnoise.briefing.models import BriefingConfig
 from neuralnoise.briefing.script import parse_dialogue_script
@@ -13,8 +16,12 @@ from neuralnoise.briefing.tts_edge import (
     SynthFn,
     synthesize_script,
 )
-from neuralnoise.models import Speaker, StudioConfig
+from neuralnoise.llm import api_key_names
+from neuralnoise.models import StudioConfig
 from neuralnoise.studio import generate_podcast_episode
+from neuralnoise.tts import TTSSetupError, check_providers
+
+FAST_ELEVENLABS_MODEL = "eleven_v4_turbo"
 
 
 class RenderBackend(Protocol):
@@ -39,9 +46,17 @@ class NeuralNoiseRenderBackend:
         self.config = config
 
     def validate(self, studio_config: StudioConfig) -> list[str]:
-        missing: list[str] = []
-        for speaker in studio_config.speakers.values():
-            missing.extend(_speaker_env_requirements(speaker))
+        """What still has to be set up before this studio config can render."""
+        missing = _missing_api_keys(studio_config.llm.model)
+        for model in studio_config.llm.agent_models.values():
+            missing.extend(_missing_api_keys(model))
+        speakers = studio_config.speakers.values()
+        if any(s.settings.provider == "elevenlabs" for s in speakers):
+            missing.extend(_unset(("ELEVENLABS_API_KEY",)))
+        try:
+            check_providers(speakers)
+        except TTSSetupError as exc:
+            missing.append(str(exc))
         return sorted(set(missing))
 
     def render(
@@ -58,10 +73,9 @@ class NeuralNoiseRenderBackend:
             generate_podcast_episode(
                 episode_name,
                 content_markdown,
-                config=studio_config,
+                config=_apply_render_profile(studio_config, render_profile),
                 format=audio_format,
                 only_script=only_script,
-                render_profile=render_profile,
             )
         except Exception as exc:
             raise RuntimeError(
@@ -209,11 +223,49 @@ def validate_studio_config_path(path: Path) -> list[str]:
     return []
 
 
-def _speaker_env_requirements(speaker: Speaker) -> list[str]:
-    if speaker.settings.provider == "openai":
-        return ["OPENAI_API_KEY"]
-    if speaker.settings.provider == "elevenlabs":
-        return ["ELEVENLABS_API_KEY"]
-    if speaker.settings.provider == "hume":
-        return ["HUME_API_KEY"]
-    return []
+def load_studio_config(path: Path) -> StudioConfig:
+    """The studio config at ``path``, or a ``ValueError`` that says what to fix."""
+    if issues := validate_studio_config_path(path):
+        raise ValueError(f"{issues[0]}. Create one with `nn init`.")
+    text = path.read_text(encoding="utf-8")
+    try:
+        return StudioConfig.model_validate_json(text)
+    except ValidationError as exc:
+        hint = ""
+        if re.search(r'"provider"\s*:\s*"(openai|hume)"', text):
+            hint = (
+                " OpenAI and Hume voices are no longer supported: use elevenlabs, kokoro "
+                "or qwen (`nn init` writes a new config)."
+            )
+        problem = exc.errors()[0]["msg"]
+        raise ValueError(f"{path} is not a valid studio config: {problem}.{hint}") from exc
+
+
+def _unset(names: tuple[str, ...]) -> list[str]:
+    """``names`` joined as one entry when none of them is set, else nothing."""
+    if not names or any(os.getenv(name) for name in names):
+        return []
+    return [" or ".join(names)]
+
+
+def _missing_api_keys(model: str) -> list[str]:
+    try:
+        return _unset(api_key_names(model))
+    except ValueError as exc:
+        return [f"valid model name ({exc})"]
+
+
+def _apply_render_profile(
+    config: StudioConfig, render_profile: Literal["balanced", "fast", "hq"]
+) -> StudioConfig:
+    """``fast`` swaps ElevenLabs voices to the turbo model. ``balanced`` and ``hq``
+    keep the models in the studio config; local voices have one quality."""
+    if render_profile != "fast":
+        return config
+    speakers = {}
+    for speaker_id, speaker in config.speakers.items():
+        settings = speaker.settings
+        if settings.provider == "elevenlabs":
+            settings = settings.model_copy(update={"voice_model": FAST_ELEVENLABS_MODEL})
+        speakers[speaker_id] = speaker.model_copy(update={"settings": settings})
+    return config.model_copy(update={"speakers": speakers})
