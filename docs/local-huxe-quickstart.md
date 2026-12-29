@@ -129,7 +129,7 @@ matches the story, and Google News stories are searched for only among the past 
 Otherwise the story keeps what the feed sent.
 
 A source that does not answer is reported, and the briefing goes on without it. If no
-stories come in at all, it stops before writing a script.
+stories come in from the others either, it stops before writing a script.
 
 ## Build A Briefing Bundle
 

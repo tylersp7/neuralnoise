@@ -33,7 +33,8 @@ MatchFn = Callable[[str, str], bool]
 _HEADING_RE = re.compile(r"^#[ \t]+(.+)$", re.MULTILINE)
 # A "# comment" in a code block is not a heading.
 _CODE_RE = re.compile(r"^(```|~~~).*?^\1", re.MULTILINE | re.DOTALL)
-_WORD_RE = re.compile(r"[^\W_]+")
+# A number such as 1.2 or 4,500 is one word.
+_WORD_RE = re.compile(r"\d+(?:[.,]\d+)+|[^\W_]+")
 
 
 def read_articles(
@@ -108,7 +109,7 @@ async def _find_article(headline: str, publisher_url: str, search: SearchFn) -> 
         if (_host(result.url) == site or _host(result.url).endswith(f".{site}"))
         and _alike(headline, result.title)
     ]
-    best = max(results, key=lambda result: _match(headline, result.title), default=None)
+    best = max(results, key=lambda result: _closeness(headline, result.title), default=None)
     return best.url if best else None
 
 
@@ -118,12 +119,16 @@ def _article_text(page: str, headline: str, matches: MatchFn) -> str:
     It ends at the next main heading, where some pages go on with another article."""
     without_code = _CODE_RE.sub(lambda code: " " * len(code[0]), page)
     headings = list(_HEADING_RE.finditer(without_code))
-    ends = [heading.start() for heading in headings[1:]] + [len(page)]
-    for heading, end in zip(headings, ends, strict=True):
+    for index, heading in enumerate(headings):
         if matches(headline, heading[1]):
+            end = headings[index + 1].start() if index + 1 < len(headings) else len(page)
             text = clean_untrusted_text(strip_media(page[heading.start() : end]))
             return text if len(text) >= MIN_ARTICLE_CHARS else ""
     return ""
+
+
+def _closeness(headline: str, title: str) -> tuple[bool, float]:
+    return _same_story(headline, title), _match(headline, title)
 
 
 def _alike(headline: str, heading: str) -> bool:
@@ -132,22 +137,18 @@ def _alike(headline: str, heading: str) -> bool:
 
 def _same_story(headline: str, heading: str) -> bool:
     """Whether a page found by searching is this story. "Rates rise" and "Rates fall", or
-    "Q1" and "Q4", are not, so every word counts, and no number may be added."""
-    return _match(headline, heading) == 1 and _numbers(headline) == _numbers(heading)
+    "up 1.2%" and "up 2.1%", are not, so the words have to be the same, in order."""
+    return _words(headline) == _words(heading)
 
 
 def _match(headline: str, other: str) -> float:
     """How much of ``headline``'s words ``other`` has, from 0 to 1."""
-    words = _words(headline)
-    return len(words & _words(other)) / len(words) if words else 0.0
+    words = set(_words(headline))
+    return len(words & set(_words(other))) / len(words) if words else 0.0
 
 
-def _words(text: str) -> set[str]:
-    return set(_WORD_RE.findall(text.lower()))
-
-
-def _numbers(text: str) -> set[str]:
-    return {word for word in _words(text) if any(map(str.isdigit, word))}
+def _words(text: str) -> list[str]:
+    return _WORD_RE.findall(text.lower())
 
 
 def _host(url: str) -> str:

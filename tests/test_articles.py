@@ -158,12 +158,38 @@ def test_a_google_news_story_is_found_on_its_publishers_site() -> None:
         ("Judge blocks Trump tariff plan", "Judge upholds Trump tariff plan"),
         ("US jobs report beats forecasts", "UK jobs report beats forecasts"),
         ("Mortgage rates today", "Mortgage rates today, June 3"),
+        ("Stocks fall 1.2%", "Stocks fall 2.1%"),
+        ("Inflation rises 3.3% in May", "Inflation rises 3% in May"),
+        ("Lakers beat Celtics", "Celtics beat Lakers"),
+        ("Court to hear case", "Court not to hear case"),
     ],
 )
 def test_a_similar_older_story_is_not_used(new: str, old: str) -> None:
     item = google_story().model_copy(update={"title": f"{new} - The Paper"})
     results = [WebResult("https://paper.example/old", old, "")]
     assert read(item, f"# {old}\n\n{STORY}", results)[0] == item
+
+
+def test_the_exact_headline_is_picked_over_one_with_the_same_words() -> None:
+    results = [
+        WebResult(
+            "https://paper.example/other",
+            "Downtown council raises city parking fees",
+            "",
+        ),
+        WebResult("https://paper.example/fees", HEADLINE, ""),
+    ]
+    assert read(google_story(), results=results)[0].url == "https://paper.example/fees"
+
+
+def test_a_page_without_a_heading_is_not_a_problem_to_report() -> None:
+    said: list[str] = []
+
+    async def load(_: str) -> str:
+        return STORY
+
+    assert read_articles([story()], CONFIG, load=load, report=said.append) == [story()]
+    assert said == ["Read the articles behind 0 of 1 headlines"]
 
 
 def test_a_google_news_story_without_a_match_is_not_replaced() -> None:
