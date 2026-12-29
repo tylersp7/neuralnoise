@@ -129,7 +129,7 @@ uv run nn brief video S2                 # record the voice and draw the video
 You get a 1080p `video.mp4` with captions and a `captions.srt`, in the episode's folder under
 `videos/`. The script model picks from five kinds of scene (headline, message, steps,
 comparison and number). NeuralNoise then looks for each number and quote in the story, and
-stops if one isn't there.
+stops if one isn't there, written the same way.
 
 That check has limits. A real number can still be used for the wrong thing, a quote can be cut
 short, and words such as "doubled" or "a third" aren't checked. Read the script and watch the

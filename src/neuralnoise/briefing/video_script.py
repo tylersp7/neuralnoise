@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterator
-from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -147,34 +146,29 @@ def stories_in(episode_dir: Path) -> dict[str, BriefingItem]:
 
 # --- the checks -------------------------------------------------------------
 
-_SCALES = {
-    "k": 3, "m": 6, "bn": 9, "b": 9, "tn": 12, "trn": 12,
-    "hundred": 2, "thousand": 3, "million": 6, "billion": 9, "trillion": 12,
-}
-# Letters that can follow a number without changing it: 15th, 10am, 30s.
-_PLAIN_ENDINGS = {"st", "nd", "rd", "th", "am", "pm", "s"}
-_SMALL = (
+# Numbers are compared as they are written, not by value: a list of every way to write
+# "billion" always misses one, and then $5 bn reads as $5.
+_NUMBER_WORDS = (
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
-    "fifteen sixteen seventeen eighteen nineteen"
+    "fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy "
+    "eighty ninety half dozen hundred thousand million billion trillion quadrillion "
+    "tens dozens hundreds thousands millions billions trillions"
 ).split()
-_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
-_WORDS = {
-    "half": Decimal("0.5"),
-    **{word: Decimal(value) for value, word in enumerate(_SMALL)},
-    **{word: Decimal(value * 10) for value, word in enumerate(_TENS, 2)},
-}
-_PERCENT = r"(?P<percent>\s?%|\s?percent\b|\s?per cent\b)?"
-_DIGITS_RE = re.compile(
-    r"(?P<digits>\d+(?:,\d{3})*(?:\.\d+)?|(?<![\w.])\.\d+)(?P<ending>[a-z]+)?"
-    r"(?:[\s-]?(?P<scale>hundred|thousand|million|billion|trillion)s?\b)?" + _PERCENT,
+_NUMBER_WORD = rf"\b(?:{'|'.join(_NUMBER_WORDS)})\b"
+_PART = "[\u00bc\u00bd\u00be\u2153\u2154]"
+_DIGITS = rf"[$\u20ac\u00a3\u00a5]?(?:(?:\d+(?:[.,]\d+)*|(?<!\d)\.\d+){_PART}?|{_PART})"
+_NUMBER_RE = re.compile(
+    rf"(?P<number>(?:{_DIGITS}|{_NUMBER_WORD})(?:[\s-]+(?:and\s+)?(?:an?\s+)?{_NUMBER_WORD})*)"
+    r"(?=(?P<gap>[\s-]?)(?P<next>[^\W\d_]+)?)",
     re.IGNORECASE,
 )
-_WORD = rf"(?:{'|'.join([*_WORDS, 'dozen', 'hundred', 'thousand', 'million', 'billion', 'trillion'])})\b"
-_WORDS_RE = re.compile(
-    rf"\b(?P<words>{_WORD}(?:[\s-]+(?:and\s+)?(?:an?\s+)?{_WORD})*){_PERCENT}", re.IGNORECASE
+# The word after a number can change how much it is ($5 bn, 60 mph, 5 crore). A short word
+# counts as part of the number unless it is one of these, so an unknown unit is refused.
+_SHORT_WORDS = set(
+    "a all an and any are as at be but by can did do for had has he her his if in is it its "
+    "may new no not now of off on or our out per she so the to too up us was we who you".split()
 )
-# "Dozens" has no value to compare, so the story has to use the same word.
-_VAGUE_RE = re.compile(r"\b(?:tens|(?:dozen|hundred|thousand|million|billion|trillion)s)\b", re.IGNORECASE)
+_LONG_UNITS = {"percent", "percentage", "crore", "lakh", "fold", *_NUMBER_WORDS}
 # A single quotation mark opens after a space and closes before one, so an apostrophe
 # inside a word is not one.
 _QUOTED_RE = re.compile(r"\"([^\"]*)\"|(?<!\w)'(?=\S)(.+?)(?<=\S)'(?!\w)")
@@ -188,67 +182,17 @@ def _plain(text: str) -> str:
     return " ".join(text.split())
 
 
-# A number's value, whether it is a percentage, and any letters that belong to it.
-NumberKey = tuple[Decimal, bool, str]
-
-
-def _numbers(text: str) -> Iterator[tuple[str, NumberKey]]:
-    """Each number in a text, in digits or words, as written and as a value."""
-    for found in _DIGITS_RE.finditer(text):
-        ending = (found["ending"] or "").lower()
-        value = Decimal(found["digits"].replace(",", ""))
-        for scale in (ending, (found["scale"] or "").lower()):
-            value *= 10 ** _SCALES.get(scale, 0)
-        if ending in _SCALES or ending in _PLAIN_ENDINGS:
-            ending = ""
-        yield found[0].strip(), (value, bool(found["percent"]), ending)
-    without_digits = _DIGITS_RE.sub(lambda found: "#" * len(found[0]), text)
-    for found in _WORDS_RE.finditer(without_digits):
-        words = [w for w in re.split(r"[\s-]+", found["words"].lower()) if w not in {"a", "an", "and"}]
-        if words == ["one"] and not found["percent"]:
-            continue  # "one of them" is not a count
-        *values, last = _word_values(words)
-        for value in values:
-            yield found[0].strip(), (value, False, "")
-        yield found[0].strip(), (last, bool(found["percent"]), "")
-
-
-def _word_values(words: list[str]) -> list[Decimal]:
-    """The values of a run of number words: "two hundred and five" is 205."""
-    values: list[Decimal] = []
-    total, group, smallest = Decimal(0), Decimal(0), 0
-
-    def finish() -> None:
-        nonlocal total, group, smallest
-        if total or group:
-            values.append(total + group)
-        total, group, smallest = Decimal(0), Decimal(0), 0
-
-    for word, following in zip(words, [*words[1:], ""], strict=True):
-        if word in _WORDS:
-            value = _WORDS[word]
-            after_hundred = group >= 100 and group % 100 == 0 and following != "hundred"
-            after_ten = group % 100 >= 20 and group % 10 == 0 and 1 <= value <= 9
-            if group and not after_hundred and not after_ten:
-                finish()
-            group += value
-            if not value:
-                values.append(value)
-        elif word == "dozen":
-            group = (group or 1) * 12
-            finish()
-        elif word == "hundred":
-            if group >= 100:
-                finish()
-            group = (group or 1) * 100
-        else:
-            scale = _SCALES[word]
-            if total and scale >= smallest:
-                values.append(total)
-                total = Decimal(0)
-            total, group, smallest = total + (group or 1) * 10**scale, Decimal(0), scale
-    finish()
-    return values
+def _numbers(text: str) -> Iterator[tuple[str, tuple[str, str]]]:
+    """Each number in a text: as written, and as the number and unit to compare."""
+    text = re.sub(r"\s?%|\bper cent\b", " percent", text, flags=re.IGNORECASE)
+    for found in _NUMBER_RE.finditer(text):
+        number = re.sub(r"[\s-]+", " ", found["number"].lower().replace(",", ""))
+        unit = (found["next"] or "").lower()
+        ordinal = not found["gap"] and unit in {"st", "nd", "rd", "th"}
+        ordinary = unit in _SHORT_WORDS or (len(unit) > 3 and unit not in _LONG_UNITS)
+        if ordinal or ordinary:
+            unit = ""
+        yield " ".join(filter(None, (found["number"], unit))), (number, unit)
 
 
 def _word_for_word(text: str, source: str) -> bool:
@@ -272,14 +216,14 @@ def find_problems(script: VideoScript, story: BriefingItem) -> list[str]:
     """What a script says that its story does not, in words a model or a person can fix."""
     source = _plain(f"{story.title}\n{story.source_label}\n{story.content}")
     known = {number for _, number in _numbers(source)}
-    vague = {word.lower() for word in _VAGUE_RE.findall(source)}
     problems = []
 
     for text in _all_text(script.model_dump()):
         plain = _plain(text)
-        invented = [written for written, number in _numbers(plain) if number not in known]
-        invented += [word for word in _VAGUE_RE.findall(plain) if word.lower() not in vague]
-        problems += [f'The number "{n}" in "{text}" is not in the story.' for n in invented]
+        for written, number in _numbers(plain):
+            # "One of them" is not a count.
+            if number not in known and number != ("one", ""):
+                problems.append(f'"{written}" in "{text}" is not written that way in the story.')
         for double, single in _QUOTED_RE.findall(plain):
             quote = (double or single).strip(" ,.")
             if not _word_for_word(quote, source):
@@ -336,8 +280,9 @@ Rules:
   claim, say who does; never repeat it as advice or as a fact.
 - Say each thing once. The takeaway is the one fact to remember from the whole story,
   and the closing "say" states that same fact.
-- Copy numbers from the story as digits. Do not add, round, count or work out new ones,
-  not even "three steps" or "half", unless the story says it.
+- Copy each number the way the story writes it: "$5 bn" stays "$5 bn", and "two" stays
+  "two". Do not add, round, count or work out new ones, not even "three steps" or "half",
+  unless the story says it.
 - Use "message" only when the story quotes someone, and put quotation marks around
   nothing else.
 - Use "steps" only for things that happen or are done in the order the story gives. Use 2

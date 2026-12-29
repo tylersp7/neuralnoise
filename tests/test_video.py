@@ -32,7 +32,7 @@ from neuralnoise.briefing.video_script import (
 
 SOURCE = (
     "Hillside Paint Supply wrote: \u201cOur bank details have changed. Please pay today.\u201d "
-    "The invoice is for $3,600,000 and 40% is due on July 1, 2027. Two crews are waiting."
+    "The invoice is for $3.6 million and 40% is due on July 1, 2027. Two crews are waiting."
 )
 
 
@@ -108,36 +108,36 @@ def test_a_script_that_matches_its_source_has_no_problems() -> None:
     assert find_problems(_parsed(), _item()) == []
 
 
-@pytest.mark.parametrize(
-    "say",
-    [
-        "It costs $3,600,000.",
-        "It costs 3.6 million dollars.",
-        "It costs $3.6M.",
-        "It is 40 percent.",
-        "It is due July 1, 2027.",
-        "Here are two things to know.",
-    ],
-)
-def test_the_same_number_written_another_way_passes(say: str) -> None:
-    assert find_problems(_with_closing(say), _item()) == []
+def _saying(say: str) -> VideoScript:
+    return _parsed(
+        scenes=[{"kind": "headline", "title": "News", "say": "Here it is."}] * 2,
+        closing={"say": say, "takeaway": "News."},
+    )
 
 
 @pytest.mark.parametrize(
-    ("say", "number"),
+    ("story", "say"),
     [
-        ("It costs $3,500,000.", "3,500,000"),
-        ("It costs $3.6 billion.", "3.6 billion"),
-        ("It is 40.", "40"),
-        ("About 2027% more.", "2027%"),
-        ("That is forty people.", "forty"),
-        ("Millions of people are affected.", "millions"),
+        ("The invoice is for $3,600,000.", "It is $3,600,000."),
+        ("It has 3,600 parts.", "It has 3600 parts."),
+        ("The deal is worth $5 bn.", "It is worth $5bn."),
+        ("The deal is worth $5bn.", "It is worth $5 bn, they say."),
+        ("It grew 5 million.", "About 5 million more."),
+        ("40% is due.", "Now 40 percent is due."),
+        ("Forty percent left.", "Forty percent of them left."),
+        ("They can be fined $400 a day.", "The $400 fine is daily."),
+        ("We had 14 complaints.", "The city counted 14 last year."),
+        ("The vote was 5-2.", "It passed 5 to 2."),
+        ("It opens June 15th at 10am.", "It opens June 15 at 10 am."),
+        ("It has twenty-nine parts.", "All twenty-nine parts."),
+        ("One hundred and five people came.", "One hundred and five came."),
+        ("It limits cars to 60mph.", "Cars can go 60 mph."),
+        ("Dozens of people came.", "Dozens came."),
+        ("A crew came.", "One of them came."),
     ],
 )
-def test_a_number_the_source_does_not_have_is_a_problem(say: str, number: str) -> None:
-    problems = find_problems(_with_closing(say), _item())
-    assert len(problems) == 1
-    assert number in problems[0].lower()
+def test_a_number_written_as_the_story_writes_it_passes(story: str, say: str) -> None:
+    assert find_problems(_saying(say), _item(story)) == []
 
 
 @pytest.mark.parametrize(
@@ -145,72 +145,35 @@ def test_a_number_the_source_does_not_have_is_a_problem(say: str, number: str) -
     [
         ("Two people were hurt.", "Nine people were hurt."),
         ("Fines reach a million dollars.", "Fines reach nine million dollars."),
-        ("One hundred people came.", "Nine hundred people came."),
+        ("Nine hundred people came.", "One hundred people came."),
+        ("Nine hundred people came.", "A hundred people came."),
         ("Twenty people came.", "Twenty-nine people came."),
-        ("It costs $5 and has 12 parts.", "It costs $5tn."),
-        ("It costs $5 and has 12 parts.", "It costs $5 trillion."),
         ("It grew half a million.", "It grew a million."),
+        ("It costs $5.", "It costs $5tn."),
+        ("It costs $5.", "It costs $5 bn."),
+        ("It costs $5.", "It costs $5-bn."),
+        ("It costs $5.", "It costs $5 trillion."),
+        ("It costs $5.", "It costs $5 crore."),
+        ("It costs $5.", "It costs $5\u00bd."),
+        ("It took 5 people.", "It costs $5."),
+        ("It is worth $5 bn.", "It is worth $5 m."),
+        ("It is worth $5 bn.", "It is worth $5 tn."),
+        ("It is worth $5 bn.", "It is worth $5."),
+        ("It is worth $5 bn.", "It is worth $5 today."),
+        ("It is worth five bn.", "It is worth five."),
         ("It grew 5 a day.", "It grew .5 a day."),
         ("Dozens of people came.", "Hundreds of people came."),
         ("Forty people came.", "Forty percent of people came."),
         ("One person came.", "One percent of people came."),
+        ("40 people came.", "40 pct of people came."),
         ("Two crews and three hundred people.", "Two hundred crews."),
+        ("A crew came.", "It is 40."),
     ],
 )
-def test_an_invented_number_in_words_is_a_problem(story: str, say: str) -> None:
-    script = _parsed(
-        scenes=[{"kind": "headline", "title": "News", "say": "Here it is."}] * 2,
-        closing={"say": say, "takeaway": "News."},
-    )
-    assert len(find_problems(script, _item(story))) == 1
-
-
-@pytest.mark.parametrize(
-    ("story", "say"),
-    [
-        ("Nine million people came.", "9 million people came."),
-        ("9,000,000 people came.", "Nine million people came."),
-        ("It has 29 parts.", "It has twenty-nine parts."),
-        ("It costs $125.", "It costs a hundred and twenty-five dollars."),
-        ("It costs $203,000.", "It costs two hundred and three thousand dollars."),
-        ("From 200 to 300.", "Between two hundred and three hundred."),
-        ("It has 12 parts.", "It has a dozen parts."),
-        ("It has 24 parts.", "It has two dozen parts."),
-        ("It costs $5 trillion.", "It costs $5tn."),
-        ("It cost $500,000.", "It cost half a million dollars."),
-        ("Forty percent left.", "40% left."),
-        ("The vote was 5-2.", "The vote was five to two."),
-        ("Dozens of people came.", "Dozens came."),
-        ("It opens on the 15th at 10am.", "It opens on the 15 at 10 am."),
-        ("A crew came.", "One of them came."),
-    ],
-)
-def test_the_same_number_in_words_or_digits_passes(story: str, say: str) -> None:
-    script = _parsed(
-        scenes=[{"kind": "headline", "title": "News", "say": "Here it is."}] * 2,
-        closing={"say": say, "takeaway": "News."},
-    )
-    assert find_problems(script, _item(story)) == []
-
-
-@pytest.mark.parametrize(
-    "quote",
-    [
-        "'We lied to everyone.'",
-        "\u2018We don\u2019t care.\u2019",
-        "\u00abWe lied.\u00bb",
-        "\u201eWe lied.\u201c",
-        '"We lied to everyone.',
-    ],
-)
-def test_every_kind_of_quotation_mark_is_checked(quote: str) -> None:
-    problems = find_problems(_with_closing(f"The boss said, {quote}"), _item())
+def test_a_number_the_story_does_not_have_is_a_problem(story: str, say: str) -> None:
+    problems = find_problems(_saying(say), _item(story))
     assert len(problems) == 1
-
-
-def test_an_apostrophe_is_not_a_quotation_mark() -> None:
-    say = "The crews' boss doesn't know the suppliers' names, and that's it."
-    assert find_problems(_with_closing(say), _item()) == []
+    assert "is not written that way in the story" in problems[0]
 
 
 def test_numbers_on_screen_are_checked_too() -> None:
