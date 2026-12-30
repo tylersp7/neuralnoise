@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -32,6 +33,7 @@ def build_episode_plan(
     items: list[BriefingItem],
     notes: list[BriefingNote] | None = None,
     now: datetime | None = None,
+    expand: Callable[[list[BriefingItem]], list[BriefingItem]] | None = None,
 ) -> EpisodePlan:
     tz = ZoneInfo(config.timezone)
     local_now = now.astimezone(tz) if now else datetime.now(tz)
@@ -40,6 +42,8 @@ def build_episode_plan(
         selected_items = fuse_personal_context(
             config.template, selected_items, items, config.max_items
         )
+    if expand is not None:
+        selected_items = expand(selected_items)
     selected_notes = notes[: config.max_notes] if notes else []
     episode_name = f"{config.id}-briefing-{local_now:%Y-%m-%d}"
     title = f"{config.name} - {local_now:%B %-d, %Y}"

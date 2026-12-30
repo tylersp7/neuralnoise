@@ -18,6 +18,7 @@ from neuralnoise.briefing.tts_edge import (
     DEFAULT_VOICES,
     _sanitize_for_tts,
     _split_sentences,
+    VoiceError,
     synthesize_dialogue_text,
     synthesize_script,
 )
@@ -221,3 +222,88 @@ def test_synthesize_dialogue_text_parses_then_synthesizes(tmp_path: Path):
     assert DEFAULT_VOICES["HOST_A"] in data
     assert DEFAULT_VOICES["HOST_B"] in data
     assert "One." in data and "Two." in data
+
+
+@pytest.fixture(autouse=True)
+def waits(monkeypatch) -> list[float]:
+    """The pauses between tries, taken without waiting."""
+    taken: list[float] = []
+    monkeypatch.setattr("neuralnoise.briefing.tts_edge.time.sleep", taken.append)
+    return taken
+
+
+def test_a_silent_service_is_given_time_to_come_back(tmp_path: Path, waits: list[float]):
+    def down(text: str, voice: str) -> bytes:
+        raise ConnectionError("closed")
+
+    with pytest.raises(VoiceError, match="after 5 attempts"):
+        synthesize_script(_two_lines(), {}, tmp_path / "e.mp3", synth_fn=down, combine_fn=_combine)
+    assert waits == sorted(waits) and len(waits) == 4
+
+
+def test_a_missing_voice_package_is_not_retried(tmp_path: Path, waits: list[float]):
+    def missing(text: str, voice: str) -> bytes:
+        raise ImportError("edge_tts")
+
+    with pytest.raises(ImportError):
+        synthesize_script(
+            _two_lines(), {}, tmp_path / "e.mp3", synth_fn=missing, combine_fn=_combine
+        )
+    assert waits == []
+
+
+def test_an_unfinished_recording_continues_where_it_stopped(tmp_path: Path):
+    out, pieces = tmp_path / "e.mp3", tmp_path / "voice"
+    asked: list[str] = []
+
+    def stops_at_two(text: str, voice: str) -> bytes:
+        asked.append(text)
+        if text == "Two.":
+            raise ConnectionError("closed")
+        return text.encode()
+
+    def works(text: str, voice: str) -> bytes:
+        asked.append(text)
+        return text.encode()
+
+    with pytest.raises(VoiceError):
+        synthesize_script(
+            _two_lines(), {}, out, synth_fn=stops_at_two, combine_fn=_combine, pieces_dir=pieces
+        )
+    assert not out.exists()
+    asked.clear()
+    synthesize_script(
+        _two_lines(), {}, out, synth_fn=works, combine_fn=_combine, pieces_dir=pieces
+    )
+    assert asked == ["Two."]
+    assert out.read_bytes() == _combine([b"One.", b"Two."])
+    assert not pieces.exists()
+
+
+def test_saved_parts_are_kept_per_voice_and_only_when_whole(tmp_path: Path):
+    text = "This sentence is comfortably longer than the size-check threshold."
+    whole = {"en-A": b"a" * 5000, "en-B": b"b" * 6000, "en-C": b"c"}  # C comes out cut short
+
+    def stop(segments: list[bytes]) -> bytes:
+        raise RuntimeError("stop before the parts are cleared")
+
+    with pytest.raises(RuntimeError, match="stop before"):
+        synthesize_script(
+            Script(lines=[ScriptLine(speaker=name, paragraph=text) for name in whole]),
+            {name: name for name in whole},
+            tmp_path / "e.mp3",
+            synth_fn=lambda text, voice: whole[voice],
+            combine_fn=stop,
+            pieces_dir=tmp_path / "voice",
+        )
+    kept = {part.read_bytes() for part in (tmp_path / "voice").iterdir()}
+    assert kept == {whole["en-A"], whole["en-B"]}
+
+
+def _two_lines() -> Script:
+    return Script(
+        lines=[
+            ScriptLine(speaker="HOST_A", paragraph="One."),
+            ScriptLine(speaker="HOST_B", paragraph="Two."),
+        ]
+    )

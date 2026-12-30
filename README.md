@@ -72,6 +72,7 @@ Put `uv run` in front of each one.
 | Command | What it does |
 | --- | --- |
 | `nn brief run --render` | Build today's briefing and read it aloud |
+| `nn brief audio` | Read the latest script aloud with the Edge voices, or finish a recording that stopped |
 | `nn brief rate` | Rate the latest stories from 1 to 5, one by one |
 | `nn brief ask "question"` | Answer from your saved notes and stories |
 | `nn brief note add --title "..." "..."` | Save a note for the next briefing |
@@ -85,6 +86,11 @@ Put `uv run` in front of each one.
 
 Ratings change the ranking once you set `preference_learning_enabled = true` and have rated
 five stories. Recent ratings count more than old ones.
+
+Many news feeds send only headlines. With `read_articles = true` under `[briefing]`, which new
+setups have, the briefing looks for the full articles behind the stories it picked. It uses an
+article only when its headline matches the story, so some stories stay as headlines. Long articles
+are cut at 4,500 characters.
 
 The [briefing guide](docs/local-huxe-quickstart.md) covers every source, email and Google
 sign-in, narration styles, notifications and schedules.
@@ -114,7 +120,9 @@ model and voices. See [local voices](docs/studio.md#local-voices-kokoro-and-qwen
 
 **Privacy.** Your settings, database, episodes and `.env` stay on your computer and are
 ignored by git. Any step you leave online sends that text or audio to its provider, including
-email and calendar items if you turned those sources on.
+email and calendar items if you turned those sources on. `read_articles` sends the headlines and
+links of news stories to [Firecrawl](https://www.firecrawl.dev/), never your email, calendar or
+notes. Leave it off if you follow a private news feed.
 
 ## Make a short video of one story
 
@@ -163,6 +171,10 @@ See the [studio guide](docs/studio.md) for models, voices, music and editing the
   [on January 14, 2027](https://developers.openai.com/api/docs/deprecations). If `briefing.toml`
   names one of them under `[briefing.models]`, change it to `gpt-6-luna`. `nn brief doctor`
   reminds you.
+- To get full articles, add `read_articles = true` under `[briefing]` in `briefing.toml`. Existing
+  setups keep it off, because it uses an online service.
+- Feeds that send whole articles are now read in full, so your `include` and `exclude` words match
+  more of them.
 - Recordings without a transcript file are transcribed once more, because an earlier version
   could keep the words of an older recording.
 

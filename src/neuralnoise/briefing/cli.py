@@ -15,6 +15,7 @@ from xml.sax.saxutils import escape
 
 import typer
 
+from neuralnoise.briefing.articles import read_articles
 from neuralnoise.briefing.audit import (
     collect_history_row,
     latest_episode_dir,
@@ -31,6 +32,7 @@ from neuralnoise.briefing.config import (
 )
 from neuralnoise.briefing.feed import publish_feed
 from neuralnoise.briefing.ingest import (
+    IngestReport,
     _find_media_sidecar,
     _resolve_google_oauth_paths,
     _local_whisper_available,
@@ -43,9 +45,16 @@ from neuralnoise.briefing.ingest import (
     write_ingest_report,
 )
 from neuralnoise.briefing.blueprints import coverage_gaps, item_kind
-from neuralnoise.briefing.models import DEFAULT_TEXT_MODEL, OPENAI_SHUTDOWNS, BriefingNote
+from neuralnoise.briefing.models import (
+    DEFAULT_TEXT_MODEL,
+    OPENAI_SHUTDOWNS,
+    BriefingConfig,
+    BriefingItem,
+    BriefingNote,
+)
 from neuralnoise.briefing.notify import BriefRunSummary, notify as send_notification
 from neuralnoise.briefing.render_verify import (
+    AudioCheck,
     check_audio_completeness,
     diff_script_vs_transcript,
 )
@@ -57,6 +66,7 @@ from neuralnoise.briefing.query import (
     synthesize_answer,
 )
 from neuralnoise.briefing.render_backend import (
+    EdgeTTSRenderBackend,
     build_render_backend,
     complete_text,
     load_studio_config,
@@ -75,6 +85,7 @@ from neuralnoise.briefing.storage import (
     item_from_row,
     note_from_row,
 )
+from neuralnoise.briefing.tts_edge import VoiceError
 from neuralnoise.briefing.validation import (
     validate_rendered_script_citations,
     write_validation_report,
@@ -131,7 +142,7 @@ def ingest(
 ):
     """Fetch and rank briefing source items."""
     config = load_config(config_path)
-    items, report = ingest_sources_with_report(config, continue_on_error=dry_run)
+    items, report = ingest_sources_with_report(config, continue_on_error=True)
 
     if not dry_run:
         store = BriefingStore(config.database_path)
@@ -142,13 +153,7 @@ def ingest(
 
     typer.echo(f"Fetched {len(items)} item(s)")
     typer.echo(f"Ingest duration: {report.total_duration_seconds:.2f}s")
-    failures = [source for source in report.source_reports if source.error]
-    if failures:
-        typer.secho(
-            "Source failures: "
-            + "; ".join(f"{source.source_id}: {source.error}" for source in failures),
-            fg=typer.colors.YELLOW,
-        )
+    _report_source_failures(report)
     for item in items[: config.max_items]:
         typer.echo(f"{item.score:5.2f}  {item.source_label}: {item.title}")
 
@@ -300,9 +305,14 @@ def run(
     store = BriefingStore(config.database_path)
     store.init()
     profile = _load_preference_profile(config, store)
-    items, ingest_report = ingest_sources_with_report(config, profile=profile)
+    items, ingest_report = ingest_sources_with_report(
+        config, continue_on_error=True, profile=profile
+    )
+    source_warnings = _report_source_failures(ingest_report)
     notes = [note_from_row(config.id, row) for row in store.list_notes(config.id, limit=config.max_notes)]
-    episode = build_episode_plan(config, items, notes=notes)
+    episode = build_episode_plan(
+        config, items, notes=notes, expand=partial(_expand_articles, config)
+    )
 
     for gap in coverage_gaps(config.template, episode.items, items):
         typer.echo(f"⚠ coverage gap: {gap}")
@@ -313,6 +323,7 @@ def run(
 
     store.upsert_sources(config.id, config.sources)
     store.upsert_items(config.id, items)
+    store.upsert_items(config.id, episode.items)  # with the articles that were read
     store.save_episode(config.id, episode)
 
     episode_dir = write_episode_artifacts(config, episode)
@@ -324,7 +335,7 @@ def run(
     typer.secho(f"Wrote briefing bundle to {episode_dir}", fg=typer.colors.GREEN)
 
     audio_check = None
-    render_warnings: list[str] = []
+    render_warnings = source_warnings
     feed_url: str | None = None
     try:
         if render and config.render_backend == "edge":
@@ -337,10 +348,7 @@ def run(
                 )
                 raise typer.Exit(1)
             artifacts = backend.render(
-                episode.name,
-                episode.content_markdown,
-                episode_dir,
-                only_script=only_script,
+                episode.name, episode.content_markdown, episode_dir, only_script=True
             )
             typer.echo("Rendered artifacts:")
             for label, path in artifacts.items():
@@ -366,19 +374,8 @@ def run(
                 typer.secho("Validated rendered script citations", fg=typer.colors.GREEN)
             # Audio integrity: a complete script can still render SHORT audio
             # (edge-tts truncation, 2026-06-24). Flag it instead of shipping silently.
-            audio_path = artifacts.get("audio")
-            if audio_path is not None:
-                script_text = (episode_dir / "script.txt").read_text(encoding="utf-8")
-                audio_check = check_audio_completeness(
-                    script_text, audio_path, min_ratio=config.min_audio_ratio
-                )
-                (episode_dir / "audio_check.json").write_text(
-                    json.dumps(audio_check.__dict__, indent=2), encoding="utf-8"
-                )
-                typer.secho(
-                    audio_check.summary,
-                    fg=typer.colors.GREEN if audio_check.ok else typer.colors.RED,
-                )
+            if not only_script:
+                audio_check = _record_episode(config, backend, episode_dir)
                 if not audio_check.ok:
                     render_warnings.append(audio_check.summary)
                     if verify_audio_strict:
@@ -456,6 +453,9 @@ def run(
             typer.secho(f"Wrote feed to {feed_path}", fg=typer.colors.GREEN)
     except typer.Exit:
         raise  # intentional abort (missing env / strict gate) — already logged loud
+    except VoiceError as exc:
+        _notify_run(config, episode, status="failed", error=str(exc))
+        _exit_unfinished_audio(exc)
     except Exception as exc:  # genuine crash — alert, then propagate
         _notify_run(config, episode, status="failed", error=str(exc))
         raise
@@ -500,6 +500,86 @@ def _notify_run(
     sent = send_notification(summary, config)
     if sent:
         typer.secho(f"Notified: {', '.join(sent)}", fg=typer.colors.BLUE)
+
+
+def _report_source_failures(report: IngestReport) -> list[str]:
+    """Say which sources failed. Stops when the others brought nothing either."""
+    failures = [source for source in report.source_reports if source.error]
+    if failures:
+        typer.secho(
+            "Source failures: "
+            + "; ".join(f"{source.source_id}: {source.error}" for source in failures),
+            fg=typer.colors.YELLOW,
+        )
+        if not any(source.item_count for source in report.source_reports):
+            typer.secho("No stories came in, so nothing was made.", fg=typer.colors.RED)
+            raise typer.Exit(1)
+    # An error can hold a feed's private address, so notifications get only the name.
+    return [f"Source failed: {source.source_id}" for source in failures]
+
+
+def _expand_articles(config: BriefingConfig, items: list[BriefingItem]) -> list[BriefingItem]:
+    return read_articles(items, config, report=typer.echo) if config.read_articles else items
+
+
+def _record_episode(
+    config: BriefingConfig, backend: EdgeTTSRenderBackend, episode_dir: Path
+) -> AudioCheck:
+    """Read the saved script aloud and check the length of the result."""
+    audio_path = backend.record(episode_dir)
+    typer.echo(f"- audio: {audio_path}")
+    check = check_audio_completeness(
+        (episode_dir / "script.txt").read_text(encoding="utf-8"),
+        audio_path,
+        min_ratio=config.min_audio_ratio,
+    )
+    (episode_dir / "audio_check.json").write_text(
+        json.dumps(check.__dict__, indent=2), encoding="utf-8"
+    )
+    typer.secho(check.summary, fg=typer.colors.GREEN if check.ok else typer.colors.RED)
+    return check
+
+
+def _exit_unfinished_audio(error: VoiceError) -> NoReturn:
+    typer.secho(
+        f"The voice service stopped answering ({error}). The script and the finished parts "
+        "are saved: run `nn brief audio` later to continue.",
+        fg=typer.colors.RED,
+    )
+    raise typer.Exit(1) from error
+
+
+@app.command()
+def audio(
+    config_path: Path = typer.Option(
+        DEFAULT_CONFIG_PATH, "--config", help="Path to the briefing TOML config."
+    ),
+    episode: str = typer.Option("latest", help="Episode dir under output_dir, or 'latest'."),
+    update_feed: bool = typer.Option(
+        True, "--feed/--no-feed", help="Publish the local RSS feed afterwards."
+    ),
+):
+    """Read an episode's saved script aloud with the Edge voice, without writing a new one."""
+    config = load_config(config_path)
+    episode_dir = config.output_dir / episode
+    if episode == "latest":
+        episode_dir = latest_episode_dir(config.output_dir) or episode_dir
+    if not (episode_dir / "script.txt").exists():
+        typer.secho(f"No script at {episode_dir / 'script.txt'}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    try:
+        _record_episode(config, EdgeTTSRenderBackend(config), episode_dir)
+    except VoiceError as exc:
+        _exit_unfinished_audio(exc)
+    except ImportError as exc:
+        typer.secho(
+            "The Edge voice is not installed: run `uv sync --extra edge`.", fg=typer.colors.RED
+        )
+        raise typer.Exit(1) from exc
+    if update_feed:
+        store = BriefingStore(config.database_path)
+        store.init()
+        typer.secho(f"Wrote feed to {publish_feed(config, store)}", fg=typer.colors.GREEN)
 
 
 @app.command(name="verify-audio")

@@ -15,8 +15,11 @@ Install with: ``uv sync --extra edge``. Two-host default voices mirror hexu.
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Callable
+import shutil
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from neuralnoise.briefing.script import Script, parse_dialogue_script
@@ -35,9 +38,10 @@ CombineFn = Callable[[list[bytes]], bytes]
 # block (rany2/edge-tts#190) and skips on a literal "&" / certain markup. We
 # therefore sanitize, split each turn into sentence-sized chunks (small inputs
 # almost never truncate), and retry a chunk whose audio is empty or implausibly
-# short for its text length.
+# short for its text length. The free service also drops connections for minutes at a
+# time, so the pauses between tries grow, and finished chunks can be kept for a rerun.
 MAX_CHUNK_CHARS = 200
-SYNTH_ATTEMPTS = 2
+RETRY_WAITS = (2, 5, 15, 30)
 # Conservative floor: real edge-tts mp3 is ~270 bytes/char; only retry when a
 # chunk's audio is <35% of a 60-bytes/char estimate (i.e. <8% of normal) so the
 # short-audio guard never false-fires on ordinary short sentences.
@@ -50,6 +54,10 @@ _MD_EMPHASIS_RE = re.compile(r"[*_`#]+")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,;:!?…])")
 _WS_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+class VoiceError(RuntimeError):
+    """The voice service gave no audio for part of the script."""
 
 
 def _sanitize_for_tts(text: str) -> str:
@@ -88,7 +96,7 @@ def _looks_truncated(text: str, audio: bytes) -> bool:
 
 
 def _synth_chunk(
-    synth: SynthFn, text: str, voice: str, line_index: int, *, attempts: int = SYNTH_ATTEMPTS
+    synth: SynthFn, text: str, voice: str, line_index: int, *, waits: Sequence[float] = RETRY_WAITS
 ) -> bytes:
     """Synthesize one chunk, retrying on empty/exception/suspiciously-short audio.
 
@@ -97,9 +105,14 @@ def _synth_chunk(
     """
     best = b""
     last_exc: Exception | None = None
-    for _ in range(attempts):
+    attempts = len(waits) + 1
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(waits[attempt - 1])
         try:
             audio = synth(text, voice) or b""
+        except ImportError:  # edge-tts is not installed: trying again cannot help
+            raise
         except Exception as exc:  # transient edge-tts/network failure
             last_exc = exc
             audio = b""
@@ -109,11 +122,11 @@ def _synth_chunk(
             return best
     if not best:
         if last_exc is not None:
-            raise RuntimeError(
+            raise VoiceError(
                 f"edge-tts failed on line {line_index} after {attempts} attempts "
                 f"(chunk {text[:40]!r}); failing loud instead of a partial episode"
             ) from last_exc
-        raise RuntimeError(
+        raise VoiceError(
             f"edge-tts returned empty audio for line {line_index} after {attempts} "
             f"attempts (chunk {text[:40]!r})"
         )
@@ -128,8 +141,13 @@ def synthesize_script(
     synth_fn: SynthFn | None = None,
     combine_fn: CombineFn | None = None,
     default_voice: str = DEFAULT_VOICE,
+    pieces_dir: Path | None = None,
 ) -> Path:
-    """Synthesize ``script`` to a single audio file at ``out_path``."""
+    """Synthesize ``script`` to a single audio file at ``out_path``.
+
+    With ``pieces_dir``, finished chunks wait there until the file is complete, so a run
+    that fails can be continued.
+    """
     synth = synth_fn or _edge_synth
     combine = combine_fn or _pydub_combine_mp3
 
@@ -141,7 +159,7 @@ def synthesize_script(
         voice = voices.get(line.speaker, default_voice)
         text = _sanitize_for_tts(line.paragraph)
         for chunk in _split_sentences(text):
-            segments.append(_synth_chunk(synth, chunk, voice, index))
+            segments.append(_saved_chunk(synth, chunk, voice, index, pieces_dir))
 
     if not segments:
         raise RuntimeError("edge-tts: nothing to synthesize after sanitizing the script")
@@ -149,7 +167,26 @@ def synthesize_script(
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(combined)
+    if pieces_dir is not None:
+        shutil.rmtree(pieces_dir, ignore_errors=True)
     return out
+
+
+def _saved_chunk(
+    synth: SynthFn, text: str, voice: str, line_index: int, pieces_dir: Path | None
+) -> bytes:
+    if pieces_dir is None:
+        return _synth_chunk(synth, text, voice, line_index)
+    piece = pieces_dir / f"{hashlib.sha256(f'{voice} {text}'.encode()).hexdigest()[:24]}.mp3"
+    if piece.exists():
+        return piece.read_bytes()
+    audio = _synth_chunk(synth, text, voice, line_index)
+    if not _looks_truncated(text, audio):
+        pieces_dir.mkdir(parents=True, exist_ok=True)
+        unfinished = piece.with_suffix(".part")
+        unfinished.write_bytes(audio)
+        unfinished.replace(piece)
+    return audio
 
 
 def synthesize_dialogue_text(
